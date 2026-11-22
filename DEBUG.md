@@ -1,5 +1,18 @@
 # Debug
 
+## 2026-11-23 Zoom Excel export verification
+
+- Live agent243 reported the exact new bundle by08:33:52. #307's natural job a8e0e77e-3c43-4724-8994-6f0945284ed6 generated and uploaded a one-page A4 fallback PDF containing307690 and the automatic author. Output job02b98f4e-cbe0-4aac-87a5-8e8b945cbbb0 recorded2/2 files and Windows queue acknowledgment2, then marked 완료08:42:49. Paper was not observed directly. Another61 purchase/shared/output regressions passed, bringing the checks to84.
+- Actual 243 rehearsal reproduced RPC_E_CALL_REJECTED at print-area setup and both close/quit calls. #307 also hit the original COM error at08:19:45 after the first file lock had been released. The default printer reported by the Agent is TSC TTP-247. The exact Office/printer condition was not established.
+- Windows interactive rehearsal with the real Excel template generated one A4 fallback page with amount/author and zero new Excel processes remaining. Live #307 data passed isolated text verification for date, department, author, title, basis, amounts, payee, body and footer.23 focused tests passed.
+- Backup C:/ERP_DB/deploy_backups/zoom_excel_20261123_082328. Operating output_set.py and expense_excel_export.py deployed through CodePulse at08:31:42.8081 and3010 returned200 with bundle4751eed408fb.243 cleaned up independently confirmed old production Excel24500 and test-only Excel14164/31204.
+- Evidence output/zoom_excel_20261123 and remote stage C:/ERP_DB/incoming_migration/zoom_excel_20261123. Graphify3830 nodes/11398 edges/118 communities. Backup and probe artifacts excluded from Git.
+
+## 2026-11-13 live schedule snapshot
+
+- Read-only105 regular_due_monitor build_regular_due_report and upcoming30-day evaluation, using the current deployed module and SQLite mode=ro. Stored report/history in output/due_schedule_20261113/report.json in the ac12 worktree; live module copy retained beside it. No send/scheduler/collection/ERP endpoint invoked.
+- Current10 rules:6 pending,3 exact received,1 issue-date warning,0 missing. Pending Nov20 autoever/etech and Nov30 daeshinict/dongyang/securepoint/pplus_dlp. Pplus last DLP invoice219 issuedAug31 (quarterly); Cloudoc excluded by configured rule. Ahnlab290 issued/receivedNov6; configuredNov7. Latest AutoEver270 and Etech271 both issuedOct20 with148830/1589236 respectively; these are historical amounts, not confirmed next bills.
+
 ## 2026-11-13 EML release evidence
 
 - Worktree C:/Users/user/.codex/worktrees/ac12/회계업무 자동화_WEB_Version; evidence output/eml_dedupe_20261113. Production backup C:/ERP_DB/deploy_backups/eml_dedupe_20261113_135724 includes source, consistent learned_data.db,184-row snapshot and legacy collector state. Remote stage C:/ERP_DB/incoming_migration/eml_dedupe_20261113.

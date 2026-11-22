@@ -1,5 +1,16 @@
 # Session
 
+## 2026-11-23 Zoom #307 Excel export recovery
+
+- Excel in the 243 interactive session reproducibly rejected print-area setup as well as workbook close and Excel quit. Recovered the matching historical Excel lock and changed the live exporter to isolate work files, retry transient COM errors and clean up only its identified Excel process.
+- Zoom now uses the existing web PDF layout if Excel ultimately fails. Corrected fallback field clipping and validated all #307 fields in an isolated render. Deployed operating source at08:31:42. See DEBUG for validation and backup.
+- #307 automatically retried08:41:31, stored the checked A4 web PDF at08:41:51 and reached 처리완료08:42:49. The Agent verified both files in the Pyeongtaek Windows print queue. The next exact checkpoint on a future Excel incident is the logged operation and owned-process cleanup, followed by the saved PDF and one output job.
+
+## 2026-11-13 upcoming regular invoice query
+
+- Read the live105 schedule module and a read-only invoice snapshot. Next expected invoices: Nov20 Hyundai AutoEver/Etech; Nov30 DaeshinICT/Dongyang/Securepoint and quarterly Pplus DLP. All6 current cycles pending. KT/Daou/Etebus received; Ahnlab received Nov6 versus configured Nov7, a date warning rather than missing mail.
+- No source/config/business/mail change. Next exact start: use a fresh live report when asked about receipt or overdue status; this dated snapshot is not a future guarantee. Evidence is recorded in DEBUG.
+
 ## 2026-11-13 EML duplicate collection prevention deployed
 
 - User explicitly approved early EML-content dedupe for both purchase and regular collection. Implemented alone in the existing common collector; preserved operating UID scans, retries, exclusions, Zoom handling and purchase analysis/approval dispatch.

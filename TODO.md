@@ -1,5 +1,16 @@
 # TODO
 
+## 2026-11-23 Zoom export failure fix
+
+- [x] Reproduce the refused Excel stage and cleanup calls, isolate workbook/PDF, target only the owned process, and validate the Zoom web PDF path.
+- [x] Run 23 focused regressions, the interactive243 rehearsal and Graphify. Deploy two files through CodePulse.
+- [x] Verify #307 live PDF upload at08:41:51 and both documents in the Pyeongtaek print queue at08:42:48.
+
+## 2026-11-13 upcoming invoice lookup
+
+- [x] Verify current operating schedules and actual receipts for the user's upcoming-invoice question: nearest Nov20 (2 vendors), then Nov30 (4 vendors including quarterly DLP).
+- No new implementation or reminder dispatch requested; no new action is pending from this lookup.
+
 ## 2026-11-13 approved EML dedupe release
 
 - [x] Back up current operating collector/SQLite and preserve the newer operating collection baseline.

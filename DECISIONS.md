@@ -1,5 +1,15 @@
 # Decisions
 
+## 2026-11-23 Excel export failure policy
+
+- Let the operating scheduler retry #307 after the existing cooldown. The scheduler issued one output job after PDF upload and reported both queue acknowledgments.
+- Use independent working directories and replace the final PDF only after a complete render. Track the isolated Excel PID through its COM window and verify executable identity and creation time before cleaning up. Use short retries for the COM rejected/busy HRESULTs.
+- Keep the Excel form as the primary path. Reuse the existing web renderer for Zoom when the template is missing or Excel conversion fails. Keep other workflows on their existing Excel form and report a failed export. Render fallback fields without silently clipping contents.
+
+## 2026-11-13 schedule answer scope
+
+- Quote the registered expected issue dates as expectations, not verified future issuance. Separate actual receipt from exact issue-date matching: Ahnlab's Nov6 invoice is received despite the Nov7 rule warning. Vendor-level monitoring does not establish completeness across every factory or invoice line.
+
 ## 2026-11-13 EML dedupe implementation boundary
 
 - Canonical identity includes original From/To/Cc/Reply-To mailboxes, subject/date, decoded text bodies and every decoded attachment. Ignore relay Message-ID/Received headers, transfer encoding, MIME boundaries and attachment filename suffixes. Preserve numbers, URLs, meaningful whitespace and attachment multiplicity; changed original dates remain separate content.
