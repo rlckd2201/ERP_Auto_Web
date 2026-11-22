@@ -1,20 +1,23 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable
 
 from .config import PROJECT_ROOT, settings
-from .erp_runner import _extract_invoice_date
+from .erp_runner import _extract_invoice_date, _site_from_biz_no, _site_from_known_text
 from .invoice_db import add_invoice_log, get_invoice, update_invoice_json
 
 Progress = Callable[[str, int, str], None]
+log = logging.getLogger(__name__)
 
 
 OUTPUT_DOCS: dict[str, list[dict[str, Any]]] = {
@@ -28,6 +31,10 @@ OUTPUT_DOCS: dict[str, list[dict[str, Any]]] = {
     "regular": [
         {"key": "erp_voucher", "label": "전표", "filename": "01_전표.pdf", "required": True},
         {"key": "tax_invoice", "label": "세금계산서", "filename": "02_세금계산서.pdf", "required": True},
+    ],
+    "zoom_billing": [
+        {"key": "tax_invoice", "label": "청구서", "filename": "01_청구서.pdf", "required": True},
+        {"key": "expense_report", "label": "현금출금결의서", "filename": "02_현금출금결의서.pdf", "required": True},
     ],
 }
 
@@ -66,6 +73,45 @@ def _invoice_data(invoice: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
+def _resolve_expense_site(invoice: dict[str, Any], data: dict[str, Any]) -> str:
+    for candidate in (
+        data.get("site_name"),
+        invoice.get("site_name"),
+        data.get("buyer_site"),
+        data.get("matched_biz_name"),
+    ):
+        site = _site_from_known_text(candidate)
+        if site:
+            return site
+
+    for candidate in (
+        data.get("buyer_biz_no"),
+        data.get("buyer_business_no"),
+        data.get("receiver_biz_no"),
+        data.get("recipient_biz_no"),
+        data.get("matched_biz_no"),
+        invoice.get("buyer_biz_no"),
+        invoice.get("buyer_business_no"),
+        invoice.get("matched_biz_no"),
+    ):
+        site = _site_from_biz_no(candidate)
+        if site:
+            return site
+
+    approval_paths = data.get("approval_pdf_paths") if isinstance(data.get("approval_pdf_paths"), list) else []
+    for candidate in (
+        *approval_paths,
+        data.get("pdf_path"),
+        invoice.get("pdf_path"),
+        data.get("subject"),
+        invoice.get("subject"),
+    ):
+        site = _site_from_known_text(candidate)
+        if site:
+            return site
+    return str(data.get("site_name") or invoice.get("site_name") or "").strip()
+
+
 def _display_date(value: object) -> str:
     text = str(value or "").strip()
     if not text:
@@ -88,6 +134,17 @@ def _expense_report_date(invoice: dict[str, Any], data: dict[str, Any]) -> str:
         return _display_date(raw_date)
     pdf_path = str(data.get("pdf_path") or invoice.get("pdf_path") or "")
     return _display_date(_extract_invoice_date(data, pdf_path))
+
+
+def _is_zoom_billing_invoice(invoice: dict[str, Any]) -> bool:
+    data = _invoice_data(invoice)
+    return bool(data.get("zoom_billing")) or str(data.get("document_kind") or "").strip().lower() == "zoom_billing"
+
+
+def _output_mode(invoice: dict[str, Any]) -> str:
+    if _is_zoom_billing_invoice(invoice):
+        return "zoom_billing"
+    return "purchase" if str(invoice.get("invoice_type") or "").lower() == "purchase" else "regular"
 
 
 def _clean_path(value: Any) -> str:
@@ -170,7 +227,7 @@ def _source_paths(invoice: dict[str, Any], key: str) -> list[str]:
 
 def build_output_set_status(invoice: dict[str, Any], *, persist: bool = False) -> dict[str, Any]:
     invoice_id = int(invoice.get("id") or 0)
-    mode = "purchase" if str(invoice.get("invoice_type") or "").lower() == "purchase" else "regular"
+    mode = _output_mode(invoice)
     data = _invoice_data(invoice)
     output_docs_data = data.get("output_docs") if isinstance(data.get("output_docs"), dict) else {}
     prior_docs = output_docs_data.get("docs") if isinstance(output_docs_data.get("docs"), list) else []
@@ -186,7 +243,7 @@ def build_output_set_status(invoice: dict[str, Any], *, persist: bool = False) -
         message = ""
         if key == "expense_report" and not existing:
             prior_status = str(prior.get("status") or "")
-            if prior_status == "failed":
+            if prior_status == "failed" and mode != "zoom_billing":
                 status = "failed"
                 message = str(prior.get("message") or prior.get("status_label") or "현금출금결의서 생성 실패")
             else:
@@ -291,9 +348,12 @@ def _expense_account(account: Any) -> str:
         "소프트웨어": "컴퓨터소프트웨어",
         "컴퓨터SW": "컴퓨터소프트웨어",
         "소모품": "소모품비",
+        "수수료": "지급수수료",
+        "서비스이용료": "지급수수료",
+        "서비스 이용료": "지급수수료",
     }
     normalized = aliases.get(raw, raw)
-    return normalized if normalized in {"집기비품", "컴퓨터소프트웨어", "소모품비"} else "소모품비"
+    return normalized if normalized in {"집기비품", "컴퓨터소프트웨어", "소모품비", "지급수수료"} else "소모품비"
 
 
 def _extract_model_name(item: dict[str, Any]) -> str:
@@ -332,8 +392,24 @@ def _aggregate_expense_items(items: list[dict[str, Any]]) -> list[dict[str, Any]
     return [grouped[key] for key in order]
 
 
+def _rebalance_expense_items_to_total(items: list[dict[str, Any]], total: int) -> list[dict[str, Any]]:
+    if not items or not total:
+        return items
+    current_total = sum(_int_value(item.get("inc_vat")) for item in items)
+    delta = _int_value(total) - current_total
+    if not delta:
+        return items
+    if abs(delta) > max(10, len(items)):
+        return items
+    adjusted = [dict(item) for item in items]
+    target_idx = max(range(len(adjusted)), key=lambda idx: _int_value(adjusted[idx].get("inc_vat")))
+    adjusted[target_idx]["inc_vat"] = max(0, _int_value(adjusted[target_idx].get("inc_vat")) + delta)
+    return adjusted
+
+
 def _build_expense_report_text(items: list[dict[str, Any]], total: int) -> tuple[str, str]:
-    account_order = ["집기비품", "컴퓨터소프트웨어", "소모품비"]
+    items = _rebalance_expense_items_to_total(items, total)
+    account_order = ["지급수수료", "집기비품", "컴퓨터소프트웨어", "소모품비"]
     grouped: dict[str, list[dict[str, Any]]] = {account: [] for account in account_order}
     for item in items:
         grouped[_expense_account(item.get("account"))].append(item)
@@ -346,6 +422,7 @@ def _build_expense_report_text(items: list[dict[str, Any]], total: int) -> tuple
         ),
     )
     header_map = {
+        "지급수수료": "서비스 이용료",
         "소모품비": "소모품 구매",
         "집기비품": "집기비품 구매",
         "컴퓨터소프트웨어": "컴퓨터소프트웨어 구매",
@@ -384,13 +461,60 @@ def _build_expense_report_text(items: list[dict[str, Any]], total: int) -> tuple
     return dominant_account, "\n".join(lines)
 
 
+def _foreign_amount_display(data: dict[str, Any]) -> str:
+    currency = str(data.get("currency") or "").strip().upper()
+    if not currency or currency == "KRW":
+        return ""
+    try:
+        foreign_total = float(str(data.get("foreign_total_amount") or "").replace(",", ""))
+    except Exception:
+        foreign_total = 0.0
+    if foreign_total <= 0:
+        return ""
+    amount = f"{foreign_total:,.2f}".rstrip("0").rstrip(".")
+    return f"{amount} {currency}"
+
+
+def _expense_amount_display(data: dict[str, Any], total: int) -> str:
+    foreign_text = _foreign_amount_display(data)
+    if foreign_text and total <= 0:
+        return foreign_text
+    return f"￦{total:,}"
+
+
+def _expense_body_amount_text(amount_text: str) -> str:
+    text = str(amount_text or "").strip()
+    if text.startswith("￦"):
+        return f"{text[1:]}원"
+    return text
+
+
+def _build_zoom_expense_report_text(data: dict[str, Any], amount_text: str) -> str:
+    billing_month = str(data.get("billing_month") or data.get("invoice_date") or "").strip()
+    item_name = str(data.get("expense_title") or "Zoom Workplace Business 사용료").strip()
+    if re.fullmatch(r"20\d{2}-\d{2}", billing_month):
+        yyyy, mm = billing_month.split("-")
+        item_name = f"Zoom Workplace Business {yyyy}년 {int(mm):02d}월 사용료"
+    display_amount = _expense_body_amount_text(amount_text)
+    return "\n".join([
+        "* 내 용 *",
+        "1. Zoom Workplace Business 사용료",
+        f"   └ {item_name} : {display_amount}",
+        f"2. 총합 : {display_amount}",
+    ])
+
+
 def _expense_footer(site_name: str) -> str:
-    if "일강" in site_name:
+    site_text = str(site_name or "")
+    if "일강" in site_text:
         return EXPENSE_FOOTER_MAP["ILGANG"]
-    if "정밀" in site_name or re.search(r"\bP[1-4]\b", site_name, re.IGNORECASE):
+    if (
+        "정밀" in site_text
+        or re.search(r"P\s*[1-4]\s*공장", site_text, re.IGNORECASE)
+        or re.search(r"\bP\s*[1-4](?!\d)", site_text, re.IGNORECASE)
+    ):
         return EXPENSE_FOOTER_MAP["DSJM"]
     return EXPENSE_FOOTER_MAP["DAESEUNG"]
-
 
 def _template_seed_candidates() -> list[Path]:
     return [
@@ -483,34 +607,26 @@ def _is_readable_template(path: Path) -> bool:
         return False
 
 
-def _excel_process_ids() -> set[int]:
-    try:
-        import psutil
-
-        return {
-            int(proc.info["pid"])
-            for proc in psutil.process_iter(["pid", "name"])
-            if str(proc.info.get("name") or "").lower() == "excel.exe"
-        }
-    except Exception:
-        return set()
-
-
-def _kill_new_excel_processes(existing_pids: set[int]) -> None:
-    try:
-        import psutil
-
-        for proc in psutil.process_iter(["pid", "name"]):
-            pid = int(proc.info.get("pid") or 0)
-            if pid in existing_pids:
-                continue
-            if str(proc.info.get("name") or "").lower() == "excel.exe":
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-    except Exception:
+def _cleanup_expense_excel(owner_path: Path) -> None:
+    if not owner_path.is_file():
         return
+    import psutil
+
+    try:
+        owner = json.loads(owner_path.read_text(encoding="ascii"))
+        excel = psutil.Process(int(owner["pid"]))
+        if excel.create_time() != owner["created"] or excel.name().casefold() != "excel.exe":
+            return
+        try:
+            excel.wait(timeout=1)
+        except psutil.TimeoutExpired:
+            excel.kill()
+            excel.wait(timeout=3)
+            log.warning("Terminated remaining Excel process from expense export: PID %d", excel.pid)
+    except psutil.NoSuchProcess:
+        pass
+    except (OSError, ValueError, TypeError, KeyError, psutil.Error):
+        log.exception("Expense Excel process cleanup failed")
 
 
 def _export_expense_report_with_excel(work_xlsx: Path, output_pdf: Path, payload: dict[str, str]) -> None:
@@ -520,11 +636,10 @@ def _export_expense_report_with_excel(work_xlsx: Path, output_pdf: Path, payload
     if not helper.exists():
         raise RuntimeError(f"현금출금결의서 Excel 변환 헬퍼가 없습니다: {helper}")
 
-    before_excel = _excel_process_ids()
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         completed = subprocess.run(
-            [sys.executable, str(helper), str(work_xlsx), str(output_pdf), str(payload_path)],
+            [sys.executable, "-X", "utf8", str(helper), str(work_xlsx), str(output_pdf), str(payload_path)],
             cwd=str(PROJECT_ROOT),
             capture_output=True,
             text=True,
@@ -534,16 +649,18 @@ def _export_expense_report_with_excel(work_xlsx: Path, output_pdf: Path, payload
             creationflags=creationflags,
         )
     except subprocess.TimeoutExpired as exc:
-        _kill_new_excel_processes(before_excel)
         raise RuntimeError(
             f"현금출금결의서 Excel PDF 변환 시간이 초과되었습니다({EXPENSE_EXCEL_EXPORT_TIMEOUT}초)."
         ) from exc
     finally:
+        _cleanup_expense_excel(payload_path.with_suffix(".excel.json"))
         try:
             payload_path.unlink(missing_ok=True)
         except OSError:
             pass
 
+    if completed.stderr and completed.returncode == 0:
+        log.warning("Expense Excel export: %s", completed.stderr.strip())
     if completed.returncode != 0:
         message = (completed.stderr or completed.stdout or "").strip()
         raise RuntimeError(f"현금출금결의서 Excel PDF 변환 실패: {message or completed.returncode}")
@@ -551,7 +668,7 @@ def _export_expense_report_with_excel(work_xlsx: Path, output_pdf: Path, payload
 
 def _expense_payload(invoice: dict[str, Any]) -> dict[str, str]:
     data = _invoice_data(invoice)
-    site = str(data.get("site_name") or invoice.get("site_name") or "").strip()
+    site = _resolve_expense_site(invoice, data)
     items = _expense_items(invoice)
     total = _int_value(
         data.get("total_sum")
@@ -563,7 +680,7 @@ def _expense_payload(invoice: dict[str, Any]) -> dict[str, str]:
     )
     if not total:
         total = sum(_int_value(item.get("inc_vat")) for item in items)
-    amount_text = f"￦{total:,}"
+    amount_text = _expense_amount_display(data, total)
     payee = str(
         data.get("vendor_name")
         or data.get("supplier_name")
@@ -573,17 +690,32 @@ def _expense_payload(invoice: dict[str, Any]) -> dict[str, str]:
     ).strip()
     dominant_account, body = _build_expense_report_text(items, total)
     title_map = {
+        "지급수수료": "서비스 이용료",
         "소모품비": "소모품 구매 건",
         "집기비품": "집기비품 구매 건",
         "컴퓨터소프트웨어": "컴퓨터소프트웨어 구매 건",
     }
-    title = f"{title_map.get(dominant_account, '구매 건')}({site or '사업장미상'})"
+    title = str(data.get("expense_title") or "").strip() or f"{title_map.get(dominant_account, '구매 건')}({site or '사업장미상'})"
+    basis = str(data.get("expense_basis") or "품의 결재본").strip()
+    body = str(data.get("expense_body") or "").strip() or body
+    payee = str(data.get("expense_payee") or "").strip() or payee
+    if _is_zoom_billing_invoice(invoice):
+        dominant_account = "지급수수료"
+        title = str(data.get("expense_title") or "Zoom Workplace Business 사용료").strip()
+        basis = "Zoom 청구서"
+        body = _build_zoom_expense_report_text(data, amount_text)
+        payee = "Zoom"
     return {
         "date": _expense_report_date(invoice, data),
         "dept": "전산팀",
-        "author": str(data.get("processor") or invoice.get("processor") or "").strip(),
+        "author": str(
+            data.get("expense_author")
+            or data.get("processor")
+            or invoice.get("processor")
+            or ""
+        ).strip(),
         "title": title,
-        "basis": "품의 결재본",
+        "basis": basis,
         "amount": amount_text,
         "settlement_amount": amount_text,
         "payee": payee,
@@ -593,7 +725,11 @@ def _expense_payload(invoice: dict[str, Any]) -> dict[str, str]:
 
 
 def _insert_pdf_textbox(page: Any, rect: Any, text: Any, fontname: str, fontsize: float = 10, align: int = 0) -> None:
-    page.insert_textbox(rect, str(text or ""), fontname=fontname, fontsize=fontsize, color=(0, 0, 0), align=align)
+    for size in (fontsize, fontsize - 1, fontsize - 2):
+        if page.insert_textbox(rect, str(text or ""), fontname=fontname, fontsize=size,
+                               color=(0, 0, 0), align=align) >= 0:
+            return
+    raise RuntimeError("현금출금결의서 웹 PDF의 입력 내용이 양식 칸을 초과했습니다.")
 
 
 def _generate_expense_report_pdf_plain(output_pdf: Path, payload: dict[str, str], note: str = "") -> str:
@@ -627,7 +763,7 @@ def _generate_expense_report_pdf_plain(output_pdf: Path, payload: dict[str, str]
         top = 58
         page.draw_rect(fitz.Rect(left, top, right, 700), color=(0, 0, 0), width=0.9)
 
-        _insert_pdf_textbox(page, fitz.Rect(70, 78, 270, 106), "현금출금결의서(정산서)", fontname, 18, 0)
+        _insert_pdf_textbox(page, fitz.Rect(66, 74, 308, 108), "현금출금결의서(정산서)", fontname, 16, 0)
         page.draw_line(fitz.Point(72, 104), fitz.Point(264, 104), color=(0, 0, 0), width=0.6)
 
         # Approval area follows the old CS Excel form closely enough when Excel COM is unavailable.
@@ -647,32 +783,32 @@ def _generate_expense_report_pdf_plain(output_pdf: Path, payload: dict[str, str]
 
         y = 118
         label_w = 84
-        value_w = 190
         row_h = 28
         draw_cell(left, y, left + label_w, y + row_h, "작성일자", size=9)
         draw_cell(left + label_w, y, ax0, y + row_h, payload.get("date", ""), size=9)
         y += row_h
         draw_cell(left, y, left + label_w, y + row_h, "청구부서", size=9)
-        draw_cell(left + label_w, y, left + label_w + 90, y + row_h, payload.get("dept", ""), size=9)
-        draw_cell(left + label_w + 90, y, left + label_w + 145, y + row_h, "작성자", size=9)
-        draw_cell(left + label_w + 145, y, ax0, y + row_h, payload.get("author", ""), size=9)
+        draw_cell(left + label_w, y, 205, y + row_h, payload.get("dept", ""), size=9)
+        draw_cell(205, y, 247, y + row_h, "작성자", size=9)
+        draw_cell(247, y, ax0, y + row_h, payload.get("author", ""), size=9)
         y += row_h
         draw_cell(left, y, left + label_w, y + row_h, "제    목", size=9)
         draw_cell(left + label_w, y, ax0, y + row_h, payload.get("title", ""), size=9, align=0)
         y += row_h
         draw_cell(left, y, left + label_w, y + row_h, "근    거", size=9)
         draw_cell(left + label_w, y, ax0, y + row_h, payload.get("basis", ""), size=9, align=0)
-        y += row_h
-        draw_cell(left, y, left + 42, y + 50, "청\n구\n금\n액", size=8)
-        draw_cell(left + 42, y, left + value_w, y + 50, payload.get("amount", ""), size=10)
-        draw_cell(left + value_w, y, left + value_w + 55, y + 25, "사후정산요", size=8)
-        draw_cell(left + value_w + 55, y, ax0, y + 25, "정산\n금액", size=8)
-        draw_cell(ax0, y, right, y + 25, "지  출  처", size=8)
-        draw_cell(left + value_w, y + 25, left + value_w + 55, y + 50, "사후정산불요", size=8)
-        draw_cell(left + value_w + 55, y + 25, ax0, y + 50, payload.get("settlement_amount", payload.get("amount", "")), size=10)
-        draw_cell(ax0 + 50, y, right, y + 25, payload.get("payee", ""), size=9)
-        draw_cell(ax0, y + 25, right, y + 50, "출금시기", size=8)
-        y += 50
+        y = ay1 + 110
+        billing_columns = (
+            (left, 155, "청구금액", payload.get("amount", "")),
+            (155, 260, "정산금액", payload.get("settlement_amount", payload.get("amount", ""))),
+            (260, 360, "사후정산요", "사후정산불요"),
+            (360, 465, "지출처", payload.get("payee", "")),
+            (465, right, "출금시기", ""),
+        )
+        for x0, x1, label, value in billing_columns:
+            draw_cell(x0, y, x1, y + 26, label, size=9)
+            draw_cell(x0, y + 26, x1, y + 58, value, size=9)
+        y += 58
 
         body_top = y
         body_bottom = 650
@@ -699,85 +835,50 @@ def _generate_expense_report_pdf_plain(output_pdf: Path, payload: dict[str, str]
     return str(output_pdf)
 
 
+
+def _generate_zoom_expense_report_pdf_plain(
+    invoice: dict[str, Any],
+    output_pdf: Path,
+    payload: dict[str, str],
+    note: str,
+) -> str | None:
+    if not _is_zoom_billing_invoice(invoice):
+        return None
+    log.warning("Zoom #%s 현금출금결의서 웹 PDF 사용: %s", invoice.get("id"), note)
+    return _generate_expense_report_pdf_plain(output_pdf, payload, note=note)
+
+
 def generate_expense_report_pdf(invoice: dict[str, Any], *, force: bool = False) -> str:
     invoice_id = int(invoice.get("id") or 0)
     output_pdf = _expense_report_path(invoice_id)
     if output_pdf.exists() and not force:
         return str(output_pdf)
     output_pdf.parent.mkdir(parents=True, exist_ok=True)
-    if output_pdf.exists() and force:
-        output_pdf.unlink()
-    payload = _expense_payload(invoice)
-    template = next((path for path in _template_candidates() if _is_readable_template(path)), None)
-    if not template:
-        raise RuntimeError(
-            r"현금출금결의서 Excel 양식 파일을 찾지 못했습니다. "
-            r"%APPDATA%\양식_현금출금정산서.xlsx 또는 C:\ERP_DB\templates에 양식을 배치해 주세요."
-        )
-
-    work_xlsx = output_pdf.parent / "현금출금결의서_작업.xlsx"
-    shutil.copy2(template, work_xlsx)
-    excel_error: Exception | None = None
-    try:
-        _export_expense_report_with_excel(work_xlsx, output_pdf, payload)
-    except Exception as exc:
-        excel_error = exc
-    if not output_pdf.exists() or output_pdf.stat().st_size <= 0:
-        if excel_error:
-            raise RuntimeError(f"현금출금결의서 Excel PDF 변환 실패: {excel_error}") from excel_error
-        raise RuntimeError("현금출금결의서 PDF 변환 결과 파일이 생성되지 않았습니다.")
-    return str(output_pdf)
-
-
-def _generate_expense_report_pdf_appdata(invoice: dict[str, Any], *, force: bool = False) -> str:
-    invoice_id = int(invoice.get("id") or 0)
-    output_pdf = _expense_report_path(invoice_id)
-    if output_pdf.exists() and not force:
-        return str(output_pdf)
-    output_pdf.parent.mkdir(parents=True, exist_ok=True)
-    if output_pdf.exists() and force:
-        output_pdf.unlink()
 
     payload = _expense_payload(invoice)
     template = next((path for path in _template_candidates() if _is_readable_template(path)), None)
-    if not template:
-        raise RuntimeError(
-            r"현금출금결의서 Excel 양식 파일을 찾지 못했습니다. "
-            r"%APPDATA%\양식_현금출금정산서.xlsx 또는 C:\ERP_DB\templates에 양식을 배치해 주세요."
-        )
-
-    appdata_work_dir = EXPENSE_APPDATA_WORK_DIR / str(invoice_id)
-    appdata_work_dir.mkdir(parents=True, exist_ok=True)
-    work_xlsx = appdata_work_dir / "expense_report_work.xlsx"
-    temp_pdf = appdata_work_dir / "04_expense_report.pdf"
-    for path in (work_xlsx, temp_pdf):
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-    shutil.copy2(template, work_xlsx)
-    excel_error: Exception | None = None
-    try:
-        _export_expense_report_with_excel(work_xlsx, temp_pdf, payload)
-    except Exception as exc:
-        excel_error = exc
-
-    if temp_pdf.exists() and temp_pdf.stat().st_size > 0:
-        try:
-            shutil.move(str(temp_pdf), str(output_pdf))
-        except OSError:
-            shutil.copy2(temp_pdf, output_pdf)
-
-    if not output_pdf.exists() or output_pdf.stat().st_size <= 0:
-        if excel_error:
-            raise RuntimeError(f"현금출금결의서 Excel PDF 변환 실패: {excel_error}") from excel_error
-        raise RuntimeError("현금출금결의서 PDF 변환 결과 파일이 생성되지 않았습니다.")
+    with tempfile.TemporaryDirectory(
+        prefix=".expense-", dir=output_pdf.parent, ignore_cleanup_errors=True
+    ) as directory:
+        work_dir = Path(directory)
+        temp_pdf = work_dir / "expense_report.pdf"
+        if template:
+            work_xlsx = work_dir / "expense_report.xlsx"
+            shutil.copy2(template, work_xlsx)
+            try:
+                _export_expense_report_with_excel(work_xlsx, temp_pdf, payload)
+            except RuntimeError as exc:
+                if not _generate_zoom_expense_report_pdf_plain(invoice, temp_pdf, payload, str(exc)):
+                    raise
+        elif not _generate_zoom_expense_report_pdf_plain(invoice, temp_pdf, payload, "Excel template missing"):
+            raise RuntimeError(
+                r"현금출금결의서 Excel 양식 파일을 찾지 못했습니다. "
+                r"%APPDATA%\양식_현금출금정산서.xlsx 또는 C:\ERP_DB\templates에 양식을 배치해 주세요."
+            )
+        if not temp_pdf.is_file() or temp_pdf.stat().st_size <= 0:
+            raise RuntimeError("현금출금결의서 PDF 변환 결과 파일이 생성되지 않았습니다.")
+        os.replace(temp_pdf, output_pdf)
     return str(output_pdf)
-
-
-def generate_expense_report_pdf(invoice: dict[str, Any], *, force: bool = False) -> str:
-    return _generate_expense_report_pdf_appdata(invoice, force=force)
 
 
 def merge_pdfs(paths: list[str], output_path: str | Path) -> str:
@@ -908,6 +1009,8 @@ def prepare_output_documents(
 
     expense_doc = next((doc for doc in status["docs"] if doc["key"] == "expense_report"), None)
     if expense_doc and expense_doc["status"] == "generate_needed" and (not selected or "expense_report" in selected):
+        if _is_zoom_billing_invoice(invoice):
+            raise RuntimeError("Zoom expense report must be generated by user PC Agent before output.")
         try:
             path = generate_expense_report_pdf(invoice)
             update_invoice_json(
@@ -962,14 +1065,80 @@ def _merged_filename(invoice: dict[str, Any], mode: str) -> str:
     return f"{int(invoice.get('id') or 0):04d}_{site}_{vendor}_전표세트.pdf"
 
 
+def _pdf_print_app_candidates() -> list[Path]:
+    roots = [
+        os.getenv("ProgramFiles"),
+        os.getenv("ProgramFiles(x86)"),
+        os.getenv("LOCALAPPDATA"),
+    ]
+    rels = [
+        r"Adobe\Acrobat DC\Acrobat\Acrobat.exe",
+        r"Adobe\Acrobat Reader DC\Reader\AcroRd32.exe",
+        r"Adobe\Acrobat Reader\Reader\AcroRd32.exe",
+    ]
+    candidates: list[Path] = []
+    seen: set[str] = set()
+    for root in roots:
+        if not root:
+            continue
+        for rel in rels:
+            path = Path(root) / rel
+            key = str(path).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            if path.exists() and path.is_file():
+                candidates.append(path)
+    return candidates
+
+
+def _print_pdf_with_direct_app(path: Path, printer_name: str) -> str:
+    errors: list[str] = []
+    wait_seconds = float(os.getenv("PDF_PRINT_WAIT_SECONDS", "3.0") or "3.0")
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    for exe in _pdf_print_app_candidates():
+        try:
+            proc = subprocess.Popen(
+                [str(exe), "/t", str(path), printer_name],
+                cwd=str(path.parent),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                creationflags=creationflags,
+            )
+            time.sleep(max(wait_seconds, 0.5))
+            code = proc.poll()
+            if code not in (None, 0):
+                errors.append(f"{exe.name}: exit {code}")
+                continue
+            return str(exe)
+        except Exception as exc:
+            errors.append(f"{exe.name}: {exc}")
+    if errors:
+        raise RuntimeError("; ".join(errors))
+    raise RuntimeError("Adobe/Reader PDF print app not found")
+
+
 def _print_pdf(path: str, printer_name: str) -> None:
     if not printer_name:
         raise RuntimeError("출력 프린터 매핑이 없습니다.")
     if not _path_exists(path):
         raise RuntimeError(f"출력 대상 PDF가 없습니다: {path}")
-    import win32api
+    pdf_path = Path(path)
+    direct_error = ""
+    try:
+        _print_pdf_with_direct_app(pdf_path, printer_name)
+        return
+    except Exception as exc:
+        direct_error = str(exc) or exc.__class__.__name__
 
-    win32api.ShellExecute(0, "printto", str(Path(path)), f'"{printer_name}"', ".", 0)
+    try:
+        import win32api
+
+        win32api.ShellExecute(0, "printto", str(pdf_path), f'"{printer_name}"', str(pdf_path.parent), 0)
+    except Exception as exc:
+        shell_error = str(exc) or exc.__class__.__name__
+        raise RuntimeError(f"PDF 출력 실패: {pdf_path.name} / direct={direct_error} / printto={shell_error}") from exc
 
 
 def run_output_set_job(
