@@ -90,31 +90,29 @@ class ZoomExpenseResilienceTests(unittest.TestCase):
                 excel.kill.assert_called_once()
                 self.assertEqual([call.args for call in process.call_args_list], [(123,), (123,)])
 
-    def test_zoom_export_failure_generates_a_complete_web_pdf(self) -> None:
-        import fitz
-
+    def test_zoom_retries_original_form_and_never_publishes_a_failed_pdf(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             template = root / "form.xlsx"
-            template.write_bytes(b"template")
+            template.write_bytes(b"original template")
             output = root / "report.pdf"
-            payload = {"date": "2026-11-23", "dept": "전산2파트", "author": "자동처리",
-                       "title": "Zoom 청구서", "amount": "307,690원", "payee": "Zoom",
-                       "body": "Zoom 이용료 307,690원", "footer": "㈜대승"}
+            attempts = []
+
+            def export(workbook, pdf, payload):
+                self.assertEqual(workbook.read_bytes(), b"original template")
+                attempts.append(workbook)
+                pdf.write_bytes(b"incomplete export")
+                raise RuntimeError("Excel call refused")
+
             with patch.object(output_set, "_expense_report_path", return_value=output), \
                  patch.object(output_set, "_template_candidates", return_value=[template]), \
-                 patch.object(output_set, "_expense_payload", return_value=payload), \
-                 patch.object(output_set, "_export_expense_report_with_excel",
-                              side_effect=RuntimeError("Excel call refused")), \
+                 patch.object(output_set, "_expense_payload", return_value={}), \
+                 patch.object(output_set, "_export_expense_report_with_excel", side_effect=export), \
                  self.assertLogs(output_set.log, level="WARNING"):
-                output_set.generate_expense_report_pdf({"id": 1, "zoom_billing": True})
-            with fitz.open(output) as report:
-                self.assertEqual(report.page_count, 1)
-                self.assertTrue(report[0].rect.height > report[0].rect.width)
-                text = report[0].get_text()
-                self.assertIn("Zoom", text)
-                self.assertIn("307,690", text)
-                self.assertIn("자동처리", text)
+                with self.assertRaisesRegex(RuntimeError, "Excel call refused"):
+                    output_set.generate_expense_report_pdf({"id": 1, "zoom_billing": True})
+            self.assertEqual(len(set(attempts)), 2)
+            self.assertFalse(output.exists())
 
     def test_page_setup_continues_when_printer_rejects_a4(self) -> None:
         page_setup = _FailingPaperSizePageSetup()

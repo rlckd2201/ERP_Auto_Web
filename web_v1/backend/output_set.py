@@ -724,130 +724,6 @@ def _expense_payload(invoice: dict[str, Any]) -> dict[str, str]:
     }
 
 
-def _insert_pdf_textbox(page: Any, rect: Any, text: Any, fontname: str, fontsize: float = 10, align: int = 0) -> None:
-    for size in (fontsize, fontsize - 1, fontsize - 2):
-        if page.insert_textbox(rect, str(text or ""), fontname=fontname, fontsize=size,
-                               color=(0, 0, 0), align=align) >= 0:
-            return
-    raise RuntimeError("현금출금결의서 웹 PDF의 입력 내용이 양식 칸을 초과했습니다.")
-
-
-def _generate_expense_report_pdf_plain(output_pdf: Path, payload: dict[str, str], note: str = "") -> str:
-    import fitz
-
-    output_pdf.parent.mkdir(parents=True, exist_ok=True)
-    if output_pdf.exists():
-        output_pdf.unlink()
-
-    doc = fitz.open()
-    try:
-        page = doc.new_page(width=595, height=842)
-        fontname = "korea"
-
-        def draw_cell(
-            x0: float,
-            y0: float,
-            x1: float,
-            y1: float,
-            text: Any = "",
-            *,
-            size: float = 9,
-            align: int = 1,
-        ) -> None:
-            page.draw_rect(fitz.Rect(x0, y0, x1, y1), color=(0, 0, 0), width=0.45)
-            if text not in {None, ""}:
-                _insert_pdf_textbox(page, fitz.Rect(x0 + 3, y0 + 4, x1 - 3, y1 - 3), text, fontname, size, align)
-
-        left = 50
-        right = 545
-        top = 58
-        page.draw_rect(fitz.Rect(left, top, right, 700), color=(0, 0, 0), width=0.9)
-
-        _insert_pdf_textbox(page, fitz.Rect(66, 74, 308, 108), "현금출금결의서(정산서)", fontname, 16, 0)
-        page.draw_line(fitz.Point(72, 104), fitz.Point(264, 104), color=(0, 0, 0), width=0.6)
-
-        # Approval area follows the old CS Excel form closely enough when Excel COM is unavailable.
-        ax0, ay0, ax1, ay1 = 315, 58, 545, 168
-        page.draw_rect(fitz.Rect(ax0, ay0, ax1, ay1 + 110), color=(0, 0, 0), width=0.45)
-        draw_cell(ax0, ay0, ax0 + 28, ay1, "작\n성\n부\n서", size=8)
-        col_w = (ax1 - ax0 - 28) / 5
-        for idx, label in enumerate(["작성", "검토", "검토", "검토", "승인"]):
-            x0 = ax0 + 28 + idx * col_w
-            draw_cell(x0, ay0, x0 + col_w, ay0 + 24, label, size=8)
-            draw_cell(x0, ay0 + 24, x0 + col_w, ay1, "", size=8)
-        draw_cell(ax0, ay1, ax0 + 28, ay1 + 110, "재\n경\n부\n서", size=8)
-        for idx, label in enumerate(["작성", "검토", "검토", "검토", "승인"]):
-            x0 = ax0 + 28 + idx * col_w
-            draw_cell(x0, ay1, x0 + col_w, ay1 + 24, label, size=8)
-            draw_cell(x0, ay1 + 24, x0 + col_w, ay1 + 110, "", size=8)
-
-        y = 118
-        label_w = 84
-        row_h = 28
-        draw_cell(left, y, left + label_w, y + row_h, "작성일자", size=9)
-        draw_cell(left + label_w, y, ax0, y + row_h, payload.get("date", ""), size=9)
-        y += row_h
-        draw_cell(left, y, left + label_w, y + row_h, "청구부서", size=9)
-        draw_cell(left + label_w, y, 205, y + row_h, payload.get("dept", ""), size=9)
-        draw_cell(205, y, 247, y + row_h, "작성자", size=9)
-        draw_cell(247, y, ax0, y + row_h, payload.get("author", ""), size=9)
-        y += row_h
-        draw_cell(left, y, left + label_w, y + row_h, "제    목", size=9)
-        draw_cell(left + label_w, y, ax0, y + row_h, payload.get("title", ""), size=9, align=0)
-        y += row_h
-        draw_cell(left, y, left + label_w, y + row_h, "근    거", size=9)
-        draw_cell(left + label_w, y, ax0, y + row_h, payload.get("basis", ""), size=9, align=0)
-        y = ay1 + 110
-        billing_columns = (
-            (left, 155, "청구금액", payload.get("amount", "")),
-            (155, 260, "정산금액", payload.get("settlement_amount", payload.get("amount", ""))),
-            (260, 360, "사후정산요", "사후정산불요"),
-            (360, 465, "지출처", payload.get("payee", "")),
-            (465, right, "출금시기", ""),
-        )
-        for x0, x1, label, value in billing_columns:
-            draw_cell(x0, y, x1, y + 26, label, size=9)
-            draw_cell(x0, y + 26, x1, y + 58, value, size=9)
-        y += 58
-
-        body_top = y
-        body_bottom = 650
-        draw_cell(left, body_top, left + 32, body_bottom, "내\n\n용", size=9)
-        page.draw_rect(fitz.Rect(left + 32, body_top, right, body_bottom), color=(0, 0, 0), width=0.45)
-        _insert_pdf_textbox(
-            page,
-            fitz.Rect(left + 50, body_top + 12, right - 15, body_bottom - 12),
-            payload.get("body", ""),
-            fontname,
-            10.5,
-            0,
-        )
-
-        _insert_pdf_textbox(page, fitz.Rect(left, 662, right, 690), payload.get("footer", ""), fontname, 8, 1)
-        if note:
-            doc.set_metadata({"subject": f"fallback: {note[:180]}"})
-        doc.save(str(output_pdf))
-    finally:
-        doc.close()
-
-    if not output_pdf.exists() or output_pdf.stat().st_size <= 0:
-        raise RuntimeError("현금출금결의서 WEB PDF 생성 결과 파일이 생성되지 않았습니다.")
-    return str(output_pdf)
-
-
-
-def _generate_zoom_expense_report_pdf_plain(
-    invoice: dict[str, Any],
-    output_pdf: Path,
-    payload: dict[str, str],
-    note: str,
-) -> str | None:
-    if not _is_zoom_billing_invoice(invoice):
-        return None
-    log.warning("Zoom #%s 현금출금결의서 웹 PDF 사용: %s", invoice.get("id"), note)
-    return _generate_expense_report_pdf_plain(output_pdf, payload, note=note)
-
-
 def generate_expense_report_pdf(invoice: dict[str, Any], *, force: bool = False) -> str:
     invoice_id = int(invoice.get("id") or 0)
     output_pdf = _expense_report_path(invoice_id)
@@ -857,28 +733,32 @@ def generate_expense_report_pdf(invoice: dict[str, Any], *, force: bool = False)
 
     payload = _expense_payload(invoice)
     template = next((path for path in _template_candidates() if _is_readable_template(path)), None)
-    with tempfile.TemporaryDirectory(
-        prefix=".expense-", dir=output_pdf.parent, ignore_cleanup_errors=True
-    ) as directory:
-        work_dir = Path(directory)
-        temp_pdf = work_dir / "expense_report.pdf"
-        if template:
+    if template is None:
+        raise RuntimeError(
+            r"현금출금결의서 Excel 양식 파일을 찾지 못했습니다. "
+            r"%APPDATA%\양식_현금출금정산서.xlsx 또는 C:\ERP_DB\templates에 양식을 배치해 주세요."
+        )
+    attempts = 2 if _is_zoom_billing_invoice(invoice) else 1
+    for attempt in range(attempts):
+        with tempfile.TemporaryDirectory(
+            prefix=".expense-", dir=output_pdf.parent, ignore_cleanup_errors=True
+        ) as directory:
+            work_dir = Path(directory)
             work_xlsx = work_dir / "expense_report.xlsx"
+            temp_pdf = work_dir / "expense_report.pdf"
             shutil.copy2(template, work_xlsx)
             try:
                 _export_expense_report_with_excel(work_xlsx, temp_pdf, payload)
-            except RuntimeError as exc:
-                if not _generate_zoom_expense_report_pdf_plain(invoice, temp_pdf, payload, str(exc)):
+            except RuntimeError:
+                if attempt + 1 == attempts:
                     raise
-        elif not _generate_zoom_expense_report_pdf_plain(invoice, temp_pdf, payload, "Excel template missing"):
-            raise RuntimeError(
-                r"현금출금결의서 Excel 양식 파일을 찾지 못했습니다. "
-                r"%APPDATA%\양식_현금출금정산서.xlsx 또는 C:\ERP_DB\templates에 양식을 배치해 주세요."
-            )
-        if not temp_pdf.is_file() or temp_pdf.stat().st_size <= 0:
-            raise RuntimeError("현금출금결의서 PDF 변환 결과 파일이 생성되지 않았습니다.")
-        os.replace(temp_pdf, output_pdf)
-    return str(output_pdf)
+                log.warning("Zoom #%s: retry the original Excel form in a new Excel session",
+                            invoice_id, exc_info=True)
+                continue
+            if not temp_pdf.is_file() or temp_pdf.stat().st_size <= 0:
+                raise RuntimeError("현금출금결의서 PDF 변환 결과 파일이 생성되지 않았습니다.")
+            os.replace(temp_pdf, output_pdf)
+            return str(output_pdf)
 
 
 def merge_pdfs(paths: list[str], output_path: str | Path) -> str:

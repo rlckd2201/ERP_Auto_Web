@@ -1,5 +1,10 @@
 # Decisions
 
+## 2026-11-23 original Zoom expense layout required
+
+- Supersedes the morning fallback policy. Zoom expenses require the original Excel template. Retry once with a fresh workbook/Excel instance and surface failure if the original form cannot be rendered. Keep isolated temp paths and process-specific cleanup.
+- Retain the historical print receipt when correcting the saved forms. Correct both the archived expense PDF and its output-set copy without automatic reprint.
+
 ## 2026-11-23 Excel export failure policy
 
 - Let the operating scheduler retry #307 after the existing cooldown. The scheduler issued one output job after PDF upload and reported both queue acknowledgments.

@@ -1,5 +1,11 @@
 # Debug
 
+## 2026-11-23 original form and Excel activation evidence
+
+- Review artifacts output/zoom_form_20261123. #274 and regenerated #307 PDF both exact A4 and identical35 ruled drawing elements. Visually checked rendered images and matched all ten populated fields against the live invoice independently.
+- Isolated automation window logging captured Excel (제품 인증 실패) and Microsoft Office 인증 마법사 just before RPC_E_CALL_REJECTED. Default PDF printer rehearsal did not clear it and restored the prior printer. Office 2021 volume activation retry failed 0xC004F074, configured KMS unreachable to the activation client. Existing Office 2013 retail license reported licensed; it did not remove the Office 2021 prompt.
+- Backup C:/ERP_DB/deploy_backups/zoom_original_form_20261123_130451 contains pre-change source and the two pre-correction PDFs. Verified CodePulse deployment13:11:10, both corrected PDFs SHA256b974167e76233fbd356527c98353ef9bcf5d1a4abd0bb39685a56c93ad5f18c9. The 08:42:49 completion and original output receipt remain.8081/3010 HTTP200.84 regression tests and Graphify update passed.
+
 ## 2026-11-23 Zoom Excel export verification
 
 - Live agent243 reported the exact new bundle by08:33:52. #307's natural job a8e0e77e-3c43-4724-8994-6f0945284ed6 generated and uploaded a one-page A4 fallback PDF containing307690 and the automatic author. Output job02b98f4e-cbe0-4aac-87a5-8e8b945cbbb0 recorded2/2 files and Windows queue acknowledgment2, then marked 완료08:42:49. Paper was not observed directly. Another61 purchase/shared/output regressions passed, bringing the checks to84.

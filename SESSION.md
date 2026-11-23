@@ -1,5 +1,10 @@
 # Session
 
+## 2026-11-23 restore original Zoom expense form
+
+- User identified a different layout in the morning print. The replacement web layout had been checked for field values but not compared to the original Excel print. Recreated #307 from the actual Excel template and verified all 35 ruled elements match #274 plus all ten values match #307.
+- At13:11:10 deployed original-form-only export and replaced both archived #307 expense PDF copies. Invoice status and the earlier output job were preserved. Next exact start is restoring normal Office 2021 activation on243 and running the original-form probe before the next scheduled Zoom invoice.
+
 ## 2026-11-23 Zoom #307 Excel export recovery
 
 - Excel in the 243 interactive session reproducibly rejected print-area setup as well as workbook close and Excel quit. Recovered the matching historical Excel lock and changed the live exporter to isolate work files, retry transient COM errors and clean up only its identified Excel process.

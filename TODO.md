@@ -1,5 +1,11 @@
 # TODO
 
+## 2026-11-23 Zoom original-form correction
+
+- [x] Compare the October and November renders, regenerate November in Excel, and verify geometry and values.
+- [x] Prevent approximate substitutes, run84 regressions, deploy through CodePulse and replace both stored #307 PDF copies with backups.
+- [ ] Restore Office 2021 activation on243 using the organization's recognized license and reachable activation service. Then rerun original-form rendering in the Agent desktop session.
+
 ## 2026-11-23 Zoom export failure fix
 
 - [x] Reproduce the refused Excel stage and cleanup calls, isolate workbook/PDF, target only the owned process, and validate the Zoom web PDF path.
