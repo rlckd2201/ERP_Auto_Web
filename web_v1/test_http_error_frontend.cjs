@@ -79,17 +79,51 @@ test('uploads use the same safe error handling and never resubmit automatically'
   assert.equal(calls[0].options.headers['X-Accounting-Session'], 'test-session');
 });
 
-test('mail status shows a bounded failure and recovers on the next successful poll', async () => {
-  const { ctx, summary } = harness([
+test('mail status recovers in the same poll without starting a collection', async () => {
+  const { ctx, calls, summary } = harness([
+    { status: 503, body: '{"error":"unavailable"}' },
     { status: 502, body: html },
     { status: 200, body: JSON.stringify({ last_finished_at: '11:25:00', saved_count: 2, auto_analyzed_count: 1, failed_count: 0 }) },
   ]);
   await ctx.loadMailCollectStatus();
-  assert.match(summary.textContent, /HTTP 502/);
-  assert.doesNotMatch(summary.textContent, /DOCTYPE|proxy details/);
-  await ctx.loadMailCollectStatus();
   assert.match(summary.textContent, /11:25:00/);
-  assert.doesNotMatch(summary.textContent, /HTTP 502/);
+  assert.match(summary.textContent, /신규 2건/);
+  assert.equal(calls.length, 3);
+  for (const { url, options } of calls) {
+    assert.equal(url, '/api/mail-collect/status');
+    assert.equal(options.method || 'GET', 'GET');
+    assert.equal(options.headers['X-Accounting-Session'], 'test-session');
+  }
+});
+
+test('persistent mail status failure stays visible until the next successful poll', async () => {
+  const { ctx, calls, summary } = harness([
+    { status: 504, body: html }, { status: 502, body: html }, { status: 503, body: '' },
+    { status: 200, body: '{"status":"error","errors":["IMAP failure"]}' },
+  ]);
+  await ctx.loadMailCollectStatus();
+  assert.equal(calls.length, 3);
+  assert.match(summary.textContent, /1분 후.*HTTP 503/);
+  assert.doesNotMatch(summary.textContent, /DOCTYPE|proxy details|신규 0건/);
+  await ctx.loadMailCollectStatus();
+  assert.match(summary.textContent, /IMAP failure/);
+  assert.doesNotMatch(summary.textContent, /HTTP 503/);
+});
+
+test('mail retry is scoped to same-origin read-only status and transient HTTP errors', async () => {
+  for (const [url, options, status] of [
+    ['/api/mail-collect/status', { method: 'POST', body: '{}' }, 503],
+    ['/api/mail-collect/status', {}, 401],
+    ['/api/mail-collect/status', {}, 500],
+    ['/api/mail-collect/history', {}, 502],
+    ['/api/jobs/purchase/mail-collect', { method: 'POST' }, 503],
+    ['https://other.example/api/mail-collect/status', {}, 503],
+  ]) {
+    const { ctx, calls } = harness([{ status, body: '{}' }]);
+    const response = await ctx.fetch(url, options);
+    assert.equal(calls.length, 1);
+    assert.equal(response.status, status);
+  }
 });
 
 test('HTML embedded in a JSON detail is not displayed', async () => {

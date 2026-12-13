@@ -831,6 +831,77 @@ class ERPLoginBot:
             self.logger.warning(f"[{self.corp_code}] {label} 크기 확인 실패: {e}")
         return ok
 
+    def _wait_for_erp_main(self, timeout=12.0):
+        """Wait for a usable K-System window. Do not send menu keys to login dialogs."""
+        deadline = time.monotonic() + timeout
+        deferred = False
+        notice = False
+        while time.monotonic() < deadline:
+            try:
+                window = self.app.top_window()
+                top = window.wrapper_object()
+                if not top.is_visible():
+                    time.sleep(ERP_POLL_WAIT)
+                    continue
+                title = (top.window_text() or "").strip()
+                auto_id = (top.element_info.automation_id or "").lower()
+                if auto_id == "mainwindow":
+                    if top.is_enabled():
+                        self.logger.info(f"메인 창 확인: title='{title}', auto_id='{auto_id}'")
+                        return window
+                    time.sleep(ERP_POLL_WAIT)
+                    continue
+                if any(tag in title for tag in ("Message", "알림", "확인", "비밀번호", "암호", "변경")):
+                    notice = True
+                    # K-System exposes the notice as a Pane. Never log dialog text or read edits.
+                    labels = [title]
+                    postpone = None
+                    for elem in top.descendants():
+                        kind = elem.element_info.control_type
+                        if kind not in ("Pane", "Text", "Button") or not elem.is_visible():
+                            continue
+                        text = (elem.window_text() or "").strip()
+                        if kind == "Button":
+                            if text.replace("&", "").split("(")[0].strip() in ("다음에", "나중에", "아니오", "아니요"):
+                                postpone = elem
+                        else:
+                            labels.append(text)
+                    body = re.sub(r"\s+", "", "".join(labels))
+                else:
+                    time.sleep(ERP_POLL_WAIT)
+                    continue
+            except Exception:
+                # Transient UIA errors are expected while the splash window is being replaced.
+                time.sleep(ERP_POLL_WAIT)
+                continue
+            password = any(word in body for word in ("비밀번호", "패스워드", "암호"))
+            blocked = any(word in body for word in ("로그인할수없", "로그인불가", "로그인이불가", "변경해야", "변경하셔야", "변경하세요", "초과하", "만료되었", "만료됐"))
+            requires_change = any(word in body for word in ("유효기간", "변경", "사용기간", "만료"))
+            if password and requires_change and blocked:
+                raise RuntimeError(
+                    f"[ERP_PASSWORD_EXPIRED] {self.corp_code} K-System 비밀번호 변경이 필요합니다. "
+                    "자동화 계정의 비밀번호를 갱신하고 설정을 확인한 뒤 다시 처리해 주세요. 전표 입력 전 중단했습니다."
+                )
+            if any(word in body for word in ("로그인실패", "일치하지않", "로그인정보가올바르지", "잠겼", "계정잠금")):
+                raise RuntimeError(
+                    f"[ERP_LOGIN_REJECTED] {self.corp_code} K-System 로그인에 실패했습니다. "
+                    "계정 상태와 로그인 설정을 확인해 주세요. 전표 입력 전 중단했습니다."
+                )
+            if password and "변경" in body and postpone is not None and not deferred:
+                # Only use the dialog's own optional button. A mandatory change has no fallback.
+                deferred = True
+                try:
+                    postpone.invoke()
+                    self.logger.info("K-System 비밀번호 변경 사전 안내를 확인했습니다.")
+                except Exception:
+                    self.logger.warning("비밀번호 변경 사전 안내가 닫혔는지 다시 확인합니다.")
+            time.sleep(ERP_POLL_WAIT)
+        reason = "로그인 알림창을 확인해 주세요." if notice else "로그인 및 접속 상태를 확인해 주세요."
+        raise RuntimeError(
+            f"[ERP_MAIN_NOT_READY] {self.corp_code} K-System 메인 화면을 확인하지 못했습니다. "
+            f"{reason} 전표 입력 전 중단했습니다."
+        )
+
     def run(self):
         try:
             process_exe = self.install_info["process_name"].lower().replace('.exe', '')
@@ -1040,57 +1111,11 @@ class ERPLoginBot:
                     except Exception as e: 
                         self.logger.warning(f"자동 입력 중 에러 발생 (스킵): {e}")
 
-            # ── [중요] 기존 v6.0에서는 여기서 return True를 해서 내비게이션을 안했음 ──
-            # 로그인 창이 닫히고 메인 화면이 뜰 때까지 대기 및 강력한 팝업 블라인드 킬러
-            main_win = None
             try:
-                for _ in range(12):  # 최대 12초 대기
-                    try:
-                        # 무조건 최상단 창을 가져와서 메인 ERP인지 먼저 판별합니다.
-                        top = self.app.top_window()
-                        top_text = top.window_text() or ""
-                        top_auto = top.element_info.automation_id or ""
-                        main_keywords = [self.corp_info.get("name", ""), "K-System", "대승", "일강", "제이엠", "더원"]
-
-                        if top.is_visible() and (top_auto == "mainwindow" or any(k and k in top_text for k in main_keywords)):
-                            # 메인 화면이 확실하게 로드된 경우
-                            main_win = top
-                            self.logger.info(f"메인 창 확인: title='{top_text}', auto_id='{top_auto}'")
-                            break
-                        
-                        # Splash/로그인 화면이 아니면 팝업일 확률이 높으므로 짧게만 처리
-                        if "Splash" not in top_text:
-                            try:
-                                top.set_focus()
-                                time.sleep(0.1)
-                                # 메인창에 N/ESC를 난사하지 않도록 팝업성 제목일 때만 fallback 키를 보냅니다.
-                                if any(k in top_text for k in ("비밀번호", "변경", "알림", "Message", "확인")):
-                                    pyautogui.press("n")       # '아니오' 단축키
-                                    pyautogui.press("escape")  # 취소 단축키
-                                    self.logger.info(f"팝업성 최상단 창('{top_text}')에 N과 ESC 전송 완료")
-                            except: pass
-                            
-                        # 추가로 전체 윈도우 중 '아니요' 버튼이 있는 창을 찾아서 직접 클릭 시도 (더블 체크)
-                        for w in self.app.windows(visible=True):
-                            try:
-                                if w == main_win: continue
-                                for btn in w.descendants(control_type="Button"):
-                                    btn_name = btn.window_text() or ""
-                                    btn_auto = btn.element_info.automation_id or ""
-                                    if "아니" in btn_name or "다음에" in btn_name or btn_auto == "btnNo":
-                                        btn.click_input()
-                                        self.logger.info(f"'{btn_name}' 버튼 직접 클릭 완료")
-                                        break
-                            except: pass
-
-                    except: pass
-                    time.sleep(ERP_POLL_WAIT)
-            except Exception as e:
-                self.logger.warning(f"메인 창 탐색 에러: {e}")
-
-            if not main_win:
-                try: main_win = self.app.top_window()
-                except: pass
+                main_win = self._wait_for_erp_main()
+            except RuntimeError as exc:
+                self.logger.error(str(exc))
+                return str(exc)
 
             if main_win:
                 try:
