@@ -244,7 +244,7 @@ class PipelineTests(unittest.TestCase):
         worker_ns = load("web_v1/backend/worker.py", {"_run_purchase_erp_input"}, dict(
             JobRecord=object, resolve_user_display_name=lambda x: x, get_invoice=lambda _: self.invoice,
             validate_purchase_invoice_for_erp=Mock(), build_regular_erp_payload=Mock(), set_invoice_status=Mock(),
-            ERROR="error", PROCESSING="processing", ERP_QUEUED="queued", settings=SimpleNamespace(erp_execution_mode="agent"),
+            ERROR="error", PROCESSING="processing", ERP_QUEUED="queued", verify_erp_batch=Mock(), settings=SimpleNamespace(erp_execution_mode="agent", sqlite_db_path=Path("test.db")),
             write_regular_erp_queue=Mock(), write_purchase_erp_queue=queue_writer), class_name="JobWorker")
         worker_ns["_run_purchase_erp_input"](SimpleNamespace(store=self.store), job)
         kwargs = queue_writer.call_args.kwargs

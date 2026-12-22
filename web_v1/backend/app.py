@@ -688,6 +688,8 @@ def _regular_auto_path_values(value: Any, *, depth: int = 0) -> set[str]:
 
 
 def _regular_auto_dedupe_keys(invoice: dict[str, Any]) -> set[str]:
+    from .invoice_identity import tax_approval_number
+
     data = _invoice_data(invoice)
     raw = invoice.get("raw") if isinstance(invoice.get("raw"), dict) else {}
     root = {"invoice": invoice, "raw": raw, "data": data}
@@ -695,6 +697,9 @@ def _regular_auto_dedupe_keys(invoice: dict[str, Any]) -> set[str]:
     invoice_id = int(invoice.get("id") or 0)
     if invoice_id:
         keys.add(f"id:{invoice_id}")
+    tax_number = tax_approval_number(invoice)
+    if tax_number:
+        keys.add(f"number:{tax_number}")
     for number in _regular_auto_number_values(root):
         keys.add(f"number:{number}")
     for path in _regular_auto_path_values(root):
@@ -735,10 +740,17 @@ def _regular_auto_mark_skip(invoice: dict[str, Any], reason: str, detail: str) -
 
 
 def _regular_auto_candidate_invoices() -> list[tuple[dict[str, Any], set[str]]]:
+    from .invoice_identity import erp_entry_holds
+
     limit = max(1, min(int(settings.regular_auto_scan_limit or 200), 200))
     summaries = list_invoices(mode="regular", limit=limit)
     invoices = [get_invoice(int(item.get("id") or 0)) for item in summaries]
     regulars = [invoice for invoice in invoices if invoice and str(invoice.get("invoice_type") or "").strip().lower() == "regular"]
+    waiting = [int(inv["id"]) for inv in regulars
+               if inv.get("status") == WAITING and not _invoice_is_zoom_billing(inv)]
+    if not waiting:
+        return []
+    holds = erp_entry_holds(settings.sqlite_db_path, waiting, automatic=True)
     blocked_keys: set[str] = set()
     for invoice in regulars:
         data = _invoice_data(invoice)
@@ -772,6 +784,10 @@ def _regular_auto_candidate_invoices() -> list[tuple[dict[str, Any], set[str]]]:
             blocked_keys.update(_regular_auto_dedupe_keys(invoice))
             continue
         keys = _regular_auto_dedupe_keys(invoice)
+        if invoice_id in holds:
+            _regular_auto_mark_skip(invoice, "tax_identity_check", holds[invoice_id])
+            blocked_keys.update(keys)
+            continue
         duplicate_keys = sorted(key for key in keys if key in blocked_keys and not key.startswith("id:"))
         if duplicate_keys:
             _regular_auto_mark_skip(invoice, "duplicate", ", ".join(duplicate_keys[:5]))
@@ -1515,7 +1531,7 @@ def on_startup() -> None:
     worker.start()
     _start_mail_collect_scheduler()
     _start_regular_auto_scheduler()
-    start_regular_due_scheduler()
+    start_regular_due_scheduler(collection_status=_mail_collect_status)
 
 
 @app.get("/health")

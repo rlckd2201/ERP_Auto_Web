@@ -12,6 +12,7 @@ from .compuzone_quote import auto_attach_compuzone_quote
 from .erp_queue import write_output_print_queue, write_purchase_erp_queue, write_regular_erp_queue
 from .erp_runner import build_regular_erp_payload, run_invoice_erp_input, validate_purchase_invoice_for_erp
 from .config import settings
+from .invoice_identity import verify_erp_batch
 from .invoice_db import ERP_QUEUED, ERROR, PROCESSING, DONE, add_invoice_log, get_invoice, set_invoice_status, update_invoice_json
 from .job_store import JobRecord, JobStore
 from .mail_collector import collect_mail_once
@@ -283,6 +284,8 @@ class JobWorker:
         if not invoice_ids:
             raise RuntimeError(f"ERP 입력 큐에 넣을 {label} 건을 선택해야 합니다.")
 
+        # Recheck on the serial worker, before any status change or ERP queue file.
+        verify_erp_batch(settings.sqlite_db_path, invoice_ids, automatic=bool(job.payload.get("regular_auto")))
         self.store.add_event(job.id, "erp", 12, f"{label} 선택 건 확인: {len(invoice_ids)}건")
         invoices: list[dict[str, Any]] = []
         for index, invoice_id in enumerate(invoice_ids, start=1):

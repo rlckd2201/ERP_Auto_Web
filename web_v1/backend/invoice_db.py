@@ -424,6 +424,9 @@ def _repair_regular_fields(result: dict[str, Any], pdf_path: str) -> dict[str, A
 
 
 def insert_crawler_invoice(subject: str, result: dict[str, Any]) -> bool:
+    from contextlib import closing
+    from .invoice_identity import find_tax_duplicate, tax_approval_number, warm_stored_identities
+
     init_db()
     pdf_path = str(result.get("pdf_path") or "")
     if not pdf_path:
@@ -441,7 +444,14 @@ def insert_crawler_invoice(subject: str, result: dict[str, Any]) -> bool:
         result["subject"] = stored_subject
         result["invoice_type"] = "regular"
 
-    with get_conn() as conn:
+    number = tax_approval_number({**result, "pdf_path": pdf_path})
+    if number:
+        result["tax_approval_number"] = number
+        with closing(get_conn()) as read_conn:
+            warm_stored_identities(read_conn)
+
+    with closing(get_conn()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
         cur = conn.cursor()
         cur.execute("SELECT id, json_data FROM invoices WHERE pdf_path=?", (pdf_path,))
         existing = cur.fetchone()
@@ -470,6 +480,13 @@ def insert_crawler_invoice(subject: str, result: dict[str, Any]) -> bool:
                     )
                     conn.commit()
             return False
+        duplicate_id = find_tax_duplicate(conn, number)
+        if duplicate_id is not None:
+            conn.execute(
+                "INSERT INTO invoice_logs (invoice_id, job_id, level, message, created_at) VALUES (?, '', 'info', ?, ?)",
+                (duplicate_id, f"동일 승인번호 중복 수집 제외: {number} / 기존 계산서 #{duplicate_id}", now_text()),
+            )
+            return False
         cur.execute(
             """
             INSERT INTO invoices (subject, pdf_path, json_data, status, received_at)
@@ -478,8 +495,11 @@ def insert_crawler_invoice(subject: str, result: dict[str, Any]) -> bool:
             (stored_subject, pdf_path, json.dumps(result, ensure_ascii=False), WAITING, now_text()),
         )
         invoice_id = int(cur.lastrowid)
+        conn.execute(
+            "INSERT INTO invoice_logs (invoice_id, job_id, level, message, created_at) VALUES (?, '', 'info', ?, ?)",
+            (invoice_id, "메일 수집으로 계산서가 등록되었습니다.", now_text()),
+        )
         conn.commit()
-    add_invoice_log(invoice_id, "메일 수집으로 계산서가 등록되었습니다.")
     return True
 
 

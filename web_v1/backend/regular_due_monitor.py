@@ -17,8 +17,9 @@ from datetime import date, datetime, timedelta
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formataddr, formatdate, getaddresses, make_msgid
+from functools import cached_property
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .config import settings
 
@@ -30,6 +31,7 @@ _scheduler_process_lock_guard = threading.RLock()
 _scheduler_process_lock_handle: Any | None = None
 _scheduler_process_lock_path: Path | None = None
 _dispatch_lock = threading.RLock()
+_collection_status: Callable[[], dict[str, Any]] | None = None
 
 
 @dataclass(frozen=True)
@@ -46,6 +48,7 @@ class DueRule:
     note: str = ""
     required_tokens: tuple[str, ...] = ()
     excluded_tokens: tuple[str, ...] = ()
+    vendor_alert_enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -78,7 +81,17 @@ REGULAR_DUE_RULES: tuple[DueRule, ...] = (
         required_tokens=("유지보수", "보수료"),
     ),
     DueRule("etech", "이테크시스템", ("이테크시스템", "이테크", "acronis"), "211-88-35257", "1개월", "day", 20),
-    DueRule("etebus", "에티버스", ("에티버스", "watching-on", "watchingon", "watching"), "106-81-43363", "1개월", "by_day", 10, note="10일 전후 수신 기준"),
+    DueRule(
+        "etebus",
+        "에티버스",
+        ("에티버스", "watching-on", "watchingon", "watching"),
+        "106-81-43363",
+        "1개월",
+        "by_day",
+        10,
+        note="10일 전후 수신 기준",
+        vendor_alert_enabled=False,
+    ),
     DueRule("ahnlab", "안랩", ("안랩", "ahnlab"), "214-81-83536", "1개월", "day", 7),
     DueRule(
         "pplus_dlp",
@@ -172,7 +185,8 @@ def _alert_start_date() -> date:
     return parsed or date(2026, 6, 1)
 
 
-def _scan_limit() -> int:
+def _snapshot_batch_size() -> int:
+    # Retain the old setting as a fetch size only. Row count cannot define a billing period.
     return max(1, min(_env_int("REGULAR_DUE_ALERT_SCAN_LIMIT", 200), 200))
 
 
@@ -297,12 +311,14 @@ def _load_state() -> dict[str, Any]:
     path = _state_path()
     try:
         if path.exists():
-            data = json.loads(path.read_text(encoding="utf-8") or "{}")
+            data = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 raise ValueError("regular due send state must be an object")
-            for key in ("sent", "vendor_alert_sent"):
+            for key in ("sent", "vendor_alert_sent", "vendor_alert_pending", "vendor_alert_due"):
                 if key in data and not isinstance(data[key], dict):
                     raise ValueError(f"invalid regular due send state: {key}")
+                if any(not isinstance(value, str) or not value.strip() for value in data.get(key, {}).values()):
+                    raise ValueError(f"invalid regular due receipt: {key}")
             return data
     except Exception:
         log.exception("regular due monitor state load failed")
@@ -426,7 +442,8 @@ def _invoice_issue_date(invoice: dict[str, Any]) -> date | None:
             parsed = _parse_date(source.get(key))
             if parsed:
                 return parsed
-    return _parse_date(data.get("pdf_path") or invoice.get("pdf_path") or "")
+    path = str(data.get("pdf_path") or invoice.get("pdf_path") or "")
+    return _parse_date(Path(path.replace("\\", "/")).name)
 
 
 def _last_day(year: int, month: int) -> int:
@@ -665,16 +682,22 @@ def _history_vendor_name(invoice: dict[str, Any]) -> str:
     return "미분류"
 
 
+class _SnapshotInvoice(dict):
+    """Cache expensive text extraction only for the lifetime of this read."""
+
+    @cached_property
+    def match_fields(self) -> tuple[str, str, str]:
+        text = _invoice_text(self)
+        return _digits(text), _invoice_identity_text(self), text.lower()
+
+
 def _rule_matches_invoice(rule: DueRule, invoice: dict[str, Any]) -> bool:
-    text = _invoice_text(invoice)
-    if rule.biz_no and _digits(rule.biz_no) in _digits(text):
-        vendor_match = True
-    else:
-        identity_text = _invoice_identity_text(invoice)
-        vendor_match = any(_alias_matches_text(alias, identity_text) for alias in rule.aliases)
-    if not vendor_match:
+    snapshot = invoice if isinstance(invoice, _SnapshotInvoice) else _SnapshotInvoice(invoice)
+    numbers, identity_text, lower = snapshot.match_fields
+    if not (rule.biz_no and _digits(rule.biz_no) in numbers) and not any(
+        _alias_matches_text(alias, identity_text) for alias in rule.aliases
+    ):
         return False
-    lower = text.lower()
     if rule.required_tokens and not any(token.lower() in lower for token in rule.required_tokens):
         return False
     if rule.excluded_tokens and any(token.lower() in lower for token in rule.excluded_tokens):
@@ -758,34 +781,38 @@ def _days_text(reference_date: date, receive_due_date: date, status: str) -> str
     return "-"
 
 def _load_regular_invoices(*, limit: int | None = None) -> list[dict[str, Any]]:
-    """Read one bounded snapshot without schema repair, writes, or ERP/PDF work."""
-    row_limit = _scan_limit() if limit is None else max(1, min(int(limit), 200))
+    """One read-only SQLite snapshot. Only the history UI limits regular rows."""
+    display_limit = None if limit is None else max(1, min(int(limit), 1000))
+    invoices: list[dict[str, Any]] = []
     uri = settings.sqlite_db_path.resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
         conn.row_factory = sqlite3.Row
-        rows = conn.execute(
+        cursor = conn.execute(
             "SELECT id, subject, pdf_path, json_data, status, processor, received_at, "
-            "processed_at, last_error, erp_job_id FROM invoices ORDER BY id DESC LIMIT ?",
-            (row_limit,),
-        ).fetchall()
-    invoices: list[dict[str, Any]] = []
-    for row in rows:
-        try:
-            raw = json.loads(row["json_data"] or "{}")
-            if not isinstance(raw, dict):
-                raise ValueError("invoice data must be an object")
-        except (TypeError, ValueError) as exc:
-            # A partial read must not turn an already received invoice into a reminder.
-            raise ValueError(f"Invalid invoice data in regular due snapshot: #{row['id']}") from exc
-        invoice_type = str(raw.get("invoice_type") or "regular").strip().lower()
-        if invoice_type != "regular":
-            continue
-        data = dict(raw)
-        if isinstance(raw.get("data"), dict):
-            data.update(raw["data"])
-        invoice = {key: row[key] for key in row.keys() if key != "json_data"}
-        invoice.update(invoice_type=invoice_type, raw=raw, data=data)
-        invoices.append(invoice)
+            "processed_at, last_error, erp_job_id FROM invoices ORDER BY id DESC"
+        )
+        cursor.arraysize = _snapshot_batch_size()
+        while rows := cursor.fetchmany():
+            for row in rows:
+                try:
+                    raw = json.loads(row["json_data"])
+                    if not isinstance(raw, dict) or not raw:
+                        raise ValueError("invoice data must be a nonempty object")
+                    nested = raw.get("data") or {}
+                    if not isinstance(nested, dict):
+                        raise ValueError("invalid nested invoice data")
+                    kind = str(raw.get("invoice_type") or nested.get("invoice_type") or "regular").strip().lower()
+                    if kind not in {"purchase", "regular"}:
+                        raise ValueError("unknown invoice type")
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"Invalid invoice data in regular due snapshot: #{row['id']}") from exc
+                if kind != "regular":
+                    continue
+                invoice = _SnapshotInvoice((key, row[key]) for key in row.keys() if key != "json_data")
+                invoice.update(invoice_type=kind, raw=raw, data={**raw, **nested})
+                invoices.append(invoice)
+                if display_limit is not None and len(invoices) >= display_limit:
+                    return invoices
     return invoices
 
 
@@ -1131,6 +1158,10 @@ def _vendor_alert_html(rule: DueRule, item: dict[str, Any], contact: DueContact)
 
 def _send_vendor_due_alert(rule: DueRule, item: dict[str, Any], *, to_addr: str | None = None, sample: bool = False) -> dict[str, Any]:
     contact = REGULAR_DUE_CONTACTS.get(rule.key)
+    if rule.key == "securepoint":
+        issue_date = _parse_date(item.get("expected_issue_date"))
+        if issue_date and issue_date >= date(2026, 12, 1):
+            contact = DueContact("시큐어포인트 세금계산서 담당자", "", "manage@securepoint.co.kr")
     if not contact:
         return {"key": rule.key, "sent": False, "reason": "missing_contact"}
     recipient = str(to_addr or contact.email or "").strip()
@@ -1142,11 +1173,59 @@ def _send_vendor_due_alert(rule: DueRule, item: dict[str, Any], *, to_addr: str 
     return {"key": rule.key, "vendor_name": rule.vendor_name, "sent": True, "to": recipient, "cc": cc_addr, "subject": subject}
 
 
+def _today() -> date:
+    return datetime.now().date()
+
+
+def _collection_ready() -> bool:
+    """A missing row is inconclusive if the shared collector has not finished."""
+    if _collection_status is None:
+        return False
+    status = _collection_status()
+    if (status.get("status") != "done" or status.get("running") or status.get("failed_count")
+            or status.get("deferred_count") or status.get("errors")):
+        return False
+    finished = datetime.fromisoformat(status["last_finished_at"])
+    age = (datetime.now(finished.tzinfo) - finished).total_seconds()
+    if not 0 <= age <= 300:
+        return False
+    # A later empty poll can still have unresolved messages in retry backoff.
+    path = settings.erp_db_dir / "purchase_mail_collect_state.json"
+    collector = json.loads(path.read_text(encoding="utf-8-sig"))
+    return isinstance(collector.get("processed"), dict) and collector.get("failures") == {}
+
+
+def _vendor_hold_reason(report: dict[str, Any], item: dict[str, Any], rule: DueRule) -> str:
+    today = _today()
+    cycle = (rule.key, item.get("expected_issue_date"), item.get("receive_due_date"))
+    if (report.get("reference_date") != today.isoformat() or today < _alert_start_date()
+            or item.get("is_trigger") is not True or cycle not in _trigger_rule_keys(today)):
+        return "outside_notification_day"
+    if not _collection_ready():
+        return "collection_unconfirmed"
+    # The report can be stale by the time internal SMTP and earlier suppliers finish.
+    invoices = _load_regular_invoices()
+    if not invoices:
+        return "empty_history"
+    expected = date.fromisoformat(item["expected_issue_date"])
+    for invoice in invoices:
+        if not _rule_matches_invoice(rule, invoice):
+            continue
+        issued = _invoice_issue_date(invoice)
+        if issued is None:
+            return "unconfirmed_invoice_date"
+        if _same_period(issued, expected):
+            return "already_received"
+    if _today() != today or not _collection_ready():
+        return "collection_unconfirmed"
+    return ""
+
+
 def _send_regular_vendor_alerts(report: dict[str, Any], state: dict[str, Any], *, force: bool = False) -> list[dict[str, Any]]:
     if not _vendor_alert_enabled():
         return [{"sent": False, "reason": "disabled"}]
-    sent = state.get("vendor_alert_sent") if isinstance(state.get("vendor_alert_sent"), dict) else {}
-    state["vendor_alert_sent"] = sent
+    sent = state.setdefault("vendor_alert_sent", {})
+    pending = state.setdefault("vendor_alert_pending", {})
     results: list[dict[str, Any]] = []
     for item in report.get("items") or []:
         if item.get("severity") != "missing":
@@ -1156,20 +1235,46 @@ def _send_regular_vendor_alerts(report: dict[str, Any], state: dict[str, Any], *
             results.append({"key": item.get("key"), "sent": False, "reason": "unknown_rule"})
             continue
         state_key = _vendor_alert_state_key(item)
-        if sent.get(state_key) and not force:
-            results.append({"key": rule.key, "vendor_name": rule.vendor_name, "sent": False, "reason": "already_sent", "state_key": state_key})
+        info = {"key": rule.key, "vendor_name": rule.vendor_name, "sent": False, "state_key": state_key}
+        # A forced internal report is never permission to duplicate external mail.
+        if not rule.vendor_alert_enabled:
+            reason = "vendor_alert_disabled"
+        elif state_key in sent:
+            reason = "already_sent"
+        elif state_key in pending:
+            reason = "delivery_unconfirmed"
+        elif "vendor_alert_due" in state and state["vendor_alert_due"].get(state_key) != report.get("reference_date"):
+            reason = "not_missing_in_daily_report"
+        else:
+            try:
+                reason = _vendor_hold_reason(report, item, rule)
+            except Exception:
+                log.exception("regular due vendor verification failed: key=%s", state_key)
+                reason = "verification_failed"
+        if reason:
+            if reason not in {"already_sent", "vendor_alert_disabled"}:
+                log.warning("regular due vendor alert held: key=%s reason=%s", state_key, reason)
+            results.append({**info, "reason": reason})
             continue
+        # Persist intent first. A lost SMTP acknowledgement or a crash after DATA
+        # needs human reconciliation, never a blind retry on the next minute.
+        pending[state_key] = datetime.now().isoformat(timespec="seconds")
+        _save_state(state)
         try:
             result = _send_vendor_due_alert(rule, item)
+        except (smtplib.SMTPRecipientsRefused, smtplib.SMTPResponseException, ConnectionRefusedError) as exc:
+            log.exception("regular due vendor alert refused: key=%s", state_key)
+            result = {**info, "error": str(exc)}
         except Exception as exc:
-            log.exception("regular due vendor alert email failed: %s", exc)
-            results.append({"key": rule.key, "vendor_name": rule.vendor_name, "sent": False, "error": str(exc), "state_key": state_key})
+            log.exception("regular due vendor delivery unconfirmed, verify manually: key=%s", state_key)
+            results.append({**info, "reason": "delivery_unconfirmed", "error": str(exc)})
             continue
-        result["state_key"] = state_key
-        results.append(result)
+        pending.pop(state_key)
         if result.get("sent"):
             sent[state_key] = datetime.now().isoformat(timespec="seconds")
-            _save_state(state)
+        _save_state(state)
+        results.append({**result, "state_key": state_key})
+        if result.get("sent"):
             log.info("regular due vendor alert sent: key=%s to=%s", state_key, result.get("to"))
     return results
 
@@ -1237,9 +1342,9 @@ def _send_regular_due_report_locked(reference_date: str | date | datetime | None
         f"{prefix} 정기 세금계산서 수신 점검 "
         f"- 누락 {report['missing_count']} / 확인 {report['warning_count']} / 예정 {report['pending_count']} / 완료 {report['ok_count']}"
     )
-    # Fail before SMTP if the success ledger cannot be persisted.
-    _save_state(state)
     if not already_sent or force:
+        # Fail before SMTP if the success ledger cannot be persisted.
+        _save_state(state)
         try:
             _send_html_mail(recipient, subject, _plain_text(report), _html_report(report))
         except Exception as exc:
@@ -1247,9 +1352,19 @@ def _send_regular_due_report_locked(reference_date: str | date | datetime | None
             return {**report, "sent": False, "error": str(exc)}
         sent[key] = datetime.now().isoformat(timespec="seconds")
         state["sent"] = sent
+        # A later deletion or a changed filter must not create a new external
+        # request after the daily report. Keep only today's original candidates.
+        if not already_sent and report_date == _today():
+            state["vendor_alert_due"] = {
+                _vendor_alert_state_key(item): report_date.isoformat()
+                for item in report["items"]
+                if item.get("is_trigger") and item.get("severity") == "missing"
+            }
         _save_state(state)
         log.info("regular due internal report sent: date=%s to=%s elapsed=%.3fs", report["reference_date"], recipient, time.monotonic() - started)
-    # Retry only suppliers without a successful receipt, even after the daily report.
+    # Old ledgers have no proof of which items were missing at report time.
+    state.setdefault("vendor_alert_due", {})
+    # Retry confirmed failures only on the actual notification day.
     vendor_alerts = _send_regular_vendor_alerts(report, state, force=force)
     if already_sent and not force:
         return {**report, "sent": False, "skipped": True, "reason": "already_sent", "state_key": key, "vendor_alerts": vendor_alerts}
@@ -1284,6 +1399,7 @@ def regular_due_history(*, limit: int = 500) -> dict[str, Any]:
 def regular_due_status(reference_date: str | date | datetime | None = None) -> dict[str, Any]:
     report = build_regular_due_report(reference_date)
     state = _load_state()
+    report["unconfirmed_vendor_deliveries"] = sorted(state.get("vendor_alert_pending", {}))
     report["state_path"] = str(_state_path())
     report["sent_keys"] = sorted((state.get("sent") or {}).keys())[-20:] if isinstance(state.get("sent"), dict) else []
     report["scheduler_started"] = _scheduler_started
@@ -1295,8 +1411,24 @@ def regular_due_status(reference_date: str | date | datetime | None = None) -> d
     return report
 
 
-def start_regular_due_scheduler() -> None:
-    global _scheduler_started
+def _scheduler_due(today: date) -> bool:
+    if today < _alert_start_date():
+        return False
+    state = _load_state()
+    if not any(k.startswith(f"{today}:") for k in state.get("sent", {})):
+        return True
+    for rule, issue, due in _due_rules_for_notify_date(today):
+        key = f"{rule.key}@{issue}@{due}"
+        if (rule.vendor_alert_enabled and _vendor_alert_enabled()
+                and state.get("vendor_alert_due", {}).get(key) == today.isoformat()
+                and key not in state.get("vendor_alert_sent", {})
+                and key not in state.get("vendor_alert_pending", {})):
+            return True
+    return False
+
+
+def start_regular_due_scheduler(*, collection_status: Callable[[], dict[str, Any]] | None = None) -> None:
+    global _scheduler_started, _collection_status
     if not _enabled():
         return
     with _scheduler_lock:
@@ -1304,6 +1436,7 @@ def start_regular_due_scheduler() -> None:
             return
         if not _acquire_scheduler_process_lock():
             return
+        _collection_status = collection_status
         _scheduler_started = True
 
     def _loop() -> None:
@@ -1311,7 +1444,7 @@ def start_regular_due_scheduler() -> None:
         while True:
             try:
                 now = datetime.now()
-                if now.hour >= _alert_hour():
+                if now.hour >= _alert_hour() and _scheduler_due(now.date()):
                     send_regular_due_report(now.date())
             except Exception:
                 log.exception("regular due scheduler failed")

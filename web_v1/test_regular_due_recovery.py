@@ -12,7 +12,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
@@ -66,20 +66,32 @@ class RecoveryCase(unittest.TestCase):
         connection.commit()
         connection.close()
 
+    def ready_collector(self, today):
+        self.create_database()
+        self.insert(1, {"invoice_type": "regular", "invoice_date": "2026-09-30"})
+        (self.root / "purchase_mail_collect_state.json").write_text(
+            '{"processed": {}, "failures": {}}', encoding="utf-8")
+        self.status = {"status": "done", "last_finished_at": datetime.now(timezone.utc).isoformat()}
+        for stub in (patch.object(monitor, "_today", return_value=today),
+                     patch.object(monitor, "_collection_status", return_value=self.status)):
+            stub.start()
+            self.addCleanup(stub.stop)
+
     def report(self, *, missing=True):
         items = []
-        for key, expected in (("securepoint", date(2026, 10, 31)), ("ahnlab", date(2026, 10, 7))):
+        for key, expected in (("securepoint", date(2026, 10, 31)), ("dongyang", date(2026, 10, 31))):
             rule = monitor._rule_by_key(key)
-            item = monitor._evaluate_rule(rule, expected, expected, date(2026, 11, 4), [], set())
+            item = monitor._evaluate_rule(rule, expected, expected, date(2026, 11, 1), [], monitor._trigger_rule_keys(date(2026, 11, 1)))
             if not missing:
                 item.update(severity="pending", status="수신예정")
             items.append(item)
         return dict(enabled=True, recipient="internal@example.com", alert_hour=12,
-                    reference_date="2026-11-04", item_count=2, trigger_count=0,
+                    reference_date="2026-11-01", item_count=2, trigger_count=2,
                     missing_count=2 if missing else 0, warning_count=0,
                     pending_count=0 if missing else 2, ok_count=0, items=items)
 
     def dispatch_fixtures(self, *, missing=True, side_effect=None):
+        self.ready_collector(date(2026, 11, 1))
         report = self.report(missing=missing)
         build = patch.object(monitor, "build_regular_due_report", side_effect=lambda *a: copy.deepcopy(report))
         smtp = patch.object(monitor, "_send_html_mail", side_effect=side_effect)
@@ -114,11 +126,11 @@ class SnapshotTests(RecoveryCase):
         self.assertTrue(all(monitor._rule_matches_invoice(monitor._rule_by_key("securepoint"), row) for row in rows))
         self.assertEqual(rows[0]["erp_job_id"], "job-existing")
 
-    def test_preserves_latest_row_limit_and_excludes_purchase(self):
+    def test_history_limit_counts_regular_rows_only(self):
         self.create_database()
         self.insert(1, {"invoice_type": "regular"})
         self.insert(2, {"invoice_type": "purchase"}, subject="컴퓨존")
-        self.assertEqual(monitor._load_regular_invoices(limit=1), [])
+        self.assertEqual([row["id"] for row in monitor._load_regular_invoices(limit=1)], [1])
         self.assertEqual([row["id"] for row in monitor._load_regular_invoices(limit=2)], [1])
 
     def test_missing_database_is_not_created(self):
@@ -225,10 +237,78 @@ class CycleTests(RecoveryCase):
 
 
 class DispatchTests(RecoveryCase):
+    def test_watching_on_skips_vendor_reminder_and_etech_still_sends(self):
+        today = date(2026, 12, 21)
+        self.ready_collector(today)
+        report = {"reference_date": today.isoformat(), "items": [
+            monitor._evaluate_rule(monitor._rule_by_key(key), issue, issue, today, [], monitor._trigger_rule_keys(today))
+            for key, issue in (("etebus", date(2026, 12, 10)), ("etech", date(2026, 12, 20)))
+        ]}
+        self.assertTrue(all(item["severity"] == "missing" for item in report["items"]))
+        previous_key = "etebus@2026-10-10@2026-10-10"
+        previous_receipt = "2026-10-11T12:00:47"
+
+        for force in (False, True):
+            with self.subTest(force=force), patch.object(monitor, "_send_html_mail") as smtp:
+                state = {"vendor_alert_sent": {previous_key: previous_receipt}}
+                watching_on, etech = monitor._send_regular_vendor_alerts(report, state, force=force)
+
+                self.assertFalse(watching_on["sent"])
+                self.assertEqual(watching_on["reason"], "vendor_alert_disabled")
+                self.assertTrue(etech["sent"])
+                smtp.assert_called_once()
+                self.assertEqual(smtp.call_args.args[0], monitor.REGULAR_DUE_CONTACTS["etech"].email)
+                self.assertEqual(state["vendor_alert_sent"][previous_key], previous_receipt)
+                self.assertNotIn(watching_on["state_key"], state["vendor_alert_sent"])
+
+    def test_securepoint_contact_changes_on_december_issue_date(self):
+        rule = monitor._rule_by_key("securepoint")
+        for issue_date, recipient, greeting in (
+            (date(2026, 11, 30), "jykim@securepoint.co.kr", "김진양 이사님"),
+            (date(2026, 12, 1), "manage@securepoint.co.kr", "시큐어포인트 세금계산서 담당자님"),
+            (date(2026, 12, 31), "manage@securepoint.co.kr", "시큐어포인트 세금계산서 담당자님"),
+        ):
+            with self.subTest(issue_date=issue_date), patch.object(monitor, "_send_html_mail") as smtp:
+                item = monitor._evaluate_rule(rule, issue_date, issue_date, date(2027, 1, 1), [], set())
+                result = monitor._send_vendor_due_alert(rule, item)
+
+                self.assertEqual(result["to"], recipient)
+                smtp.assert_called_once()
+                destination, subject, plain, rich = smtp.call_args.args
+                self.assertEqual(destination, recipient)
+                self.assertIn(issue_date.isoformat(), subject)
+                self.assertIn(f"{greeting}, 안녕하세요.", plain)
+                self.assertIn(f"{greeting}, 안녕하세요.", rich)
+
+    def test_securepoint_december_dispatch_keeps_existing_cycle_receipts(self):
+        rule = monitor._rule_by_key("securepoint")
+        november = date(2026, 11, 30)
+        december = date(2026, 12, 31)
+        today = date(2027, 1, 1)
+        self.ready_collector(today)
+        report = {"reference_date": today.isoformat(), "items": [
+            monitor._evaluate_rule(rule, issue_date, issue_date, today, [], monitor._trigger_rule_keys(today))
+            for issue_date in (november, december)
+        ]}
+        previous_key = "securepoint@2026-11-30@2026-11-30"
+        previous_receipt = "2026-12-01T12:01:03"
+        state = {"vendor_alert_sent": {previous_key: previous_receipt}}
+
+        with patch.object(monitor, "_send_html_mail") as smtp:
+            first = monitor._send_regular_vendor_alerts(report, state)
+            repeated = monitor._send_regular_vendor_alerts(report, state)
+
+        self.assertEqual(first[0]["reason"], "already_sent")
+        self.assertEqual(first[1]["to"], "manage@securepoint.co.kr")
+        self.assertEqual([item["reason"] for item in repeated], ["already_sent", "already_sent"])
+        smtp.assert_called_once()
+        self.assertEqual(state["vendor_alert_sent"][previous_key], previous_receipt)
+        self.assertIn("securepoint@2026-12-31@2026-12-31", state["vendor_alert_sent"])
+
     def test_internal_report_and_each_vendor_are_sent_once(self):
         _, _, smtp = self.dispatch_fixtures()
-        self.assertTrue(monitor.send_regular_due_report("2026-11-04")["sent"])
-        self.assertEqual(monitor.send_regular_due_report("2026-11-04")["reason"], "already_sent")
+        self.assertTrue(monitor.send_regular_due_report("2026-11-01")["sent"])
+        self.assertEqual(monitor.send_regular_due_report("2026-11-01")["reason"], "already_sent")
         self.assertEqual(smtp.call_count, 3)
         state = monitor._load_state()
         self.assertEqual(len(state["sent"]), 1)
@@ -241,13 +321,13 @@ class DispatchTests(RecoveryCase):
             if to == "jykim@securepoint.co.kr" and attempts.count(to) == 1:
                 raise smtplib.SMTPRecipientsRefused({to: (450, b"temporary refusal")})
         self.dispatch_fixtures(side_effect=send)
-        monitor.send_regular_due_report("2026-11-04")
+        monitor.send_regular_due_report("2026-11-01")
         self.assertEqual(len(monitor._load_state()["vendor_alert_sent"]), 1)
-        monitor.send_regular_due_report("2026-11-04")
-        monitor.send_regular_due_report("2026-11-04")
+        monitor.send_regular_due_report("2026-11-01")
+        monitor.send_regular_due_report("2026-11-01")
         self.assertEqual(attempts.count("internal@example.com"), 1)
         self.assertEqual(attempts.count("jykim@securepoint.co.kr"), 2)
-        self.assertEqual(attempts.count("sijun.park@ahnlab.com"), 1)
+        self.assertEqual(attempts.count(monitor.REGULAR_DUE_CONTACTS["dongyang"].email), 1)
         self.assertEqual(len(monitor._load_state()["vendor_alert_sent"]), 2)
 
     def test_received_invoice_cancels_previously_failed_vendor_retry(self):
@@ -255,10 +335,10 @@ class DispatchTests(RecoveryCase):
             if to == "jykim@securepoint.co.kr":
                 raise smtplib.SMTPRecipientsRefused({to: (450, b"temporary refusal")})
         report, _, smtp = self.dispatch_fixtures(side_effect=send)
-        monitor.send_regular_due_report("2026-11-04")
+        monitor.send_regular_due_report("2026-11-01")
         report["items"][0].update(severity="ok", status="수신완료")
         count = smtp.call_count
-        monitor.send_regular_due_report("2026-11-04")
+        monitor.send_regular_due_report("2026-11-01")
         self.assertEqual(smtp.call_count, count)
 
     def test_internal_failure_retries_on_next_call(self):
@@ -268,9 +348,9 @@ class DispatchTests(RecoveryCase):
             if len(attempts) == 1:
                 raise smtplib.SMTPConnectError(421, b"unavailable")
         self.dispatch_fixtures(missing=False, side_effect=send)
-        self.assertIn("error", monitor.send_regular_due_report("2026-11-04"))
+        self.assertIn("error", monitor.send_regular_due_report("2026-11-01"))
         self.assertFalse(monitor._load_state().get("sent"))
-        self.assertTrue(monitor.send_regular_due_report("2026-11-04")["sent"])
+        self.assertTrue(monitor.send_regular_due_report("2026-11-01")["sent"])
         self.assertEqual(len(attempts), 2)
 
     def test_internal_success_is_persisted_before_vendor_dispatch(self):
@@ -278,25 +358,25 @@ class DispatchTests(RecoveryCase):
             if to != "internal@example.com":
                 self.assertTrue(monitor._load_state()["sent"])
         self.dispatch_fixtures(side_effect=send)
-        monitor.send_regular_due_report("2026-11-04")
+        monitor.send_regular_due_report("2026-11-01")
 
     def test_existing_legacy_daily_key_deduplicates_changed_report_items(self):
-        monitor._save_state({"sent": {"2026-11-04:old-items": "2026-11-04T12:00:00"}})
+        monitor._save_state({"sent": {"2026-11-01:old-items": "2026-11-01T12:00:00"}})
         _, _, smtp = self.dispatch_fixtures(missing=False)
-        self.assertEqual(monitor.send_regular_due_report("2026-11-04")["reason"], "already_sent")
+        self.assertEqual(monitor.send_regular_due_report("2026-11-01")["reason"], "already_sent")
         smtp.assert_not_called()
 
     def test_explicit_force_keeps_existing_resend_behavior(self):
         _, _, smtp = self.dispatch_fixtures(missing=False)
-        monitor.send_regular_due_report("2026-11-04")
-        self.assertTrue(monitor.send_regular_due_report("2026-11-04", force=True)["sent"])
+        monitor.send_regular_due_report("2026-11-01")
+        self.assertTrue(monitor.send_regular_due_report("2026-11-01", force=True)["sent"])
         self.assertEqual(smtp.call_count, 2)
 
     def test_corrupt_ledger_stops_before_sending(self):
         monitor._state_path().write_text("{corrupt", encoding="utf-8")
         _, build, smtp = self.dispatch_fixtures()
         with self.assertRaises(ValueError):
-            monitor.send_regular_due_report("2026-11-04")
+            monitor.send_regular_due_report("2026-11-01")
         build.assert_not_called()
         smtp.assert_not_called()
 
@@ -304,14 +384,14 @@ class DispatchTests(RecoveryCase):
         monitor._state_path().write_text('{"sent": []}', encoding="utf-8")
         _, _, smtp = self.dispatch_fixtures()
         with self.assertRaises(ValueError):
-            monitor.send_regular_due_report("2026-11-04")
+            monitor.send_regular_due_report("2026-11-01")
         smtp.assert_not_called()
 
     def test_unwritable_state_stops_before_smtp(self):
         _, _, smtp = self.dispatch_fixtures()
         with patch.object(monitor, "_save_state", side_effect=PermissionError("blocked")):
             with self.assertRaises(PermissionError):
-                monitor.send_regular_due_report("2026-11-04")
+                monitor.send_regular_due_report("2026-11-01")
         smtp.assert_not_called()
 
     def test_concurrent_callers_share_one_daily_send(self):
@@ -319,7 +399,7 @@ class DispatchTests(RecoveryCase):
             time.sleep(0.03)
         _, _, smtp = self.dispatch_fixtures(missing=False, side_effect=delayed_send)
         with ThreadPoolExecutor(max_workers=5) as pool:
-            results = list(pool.map(lambda _: monitor.send_regular_due_report("2026-11-04"), range(5)))
+            results = list(pool.map(lambda _: monitor.send_regular_due_report("2026-11-01"), range(5)))
         self.assertEqual(sum(bool(result["sent"]) for result in results), 1)
         smtp.assert_called_once()
 
@@ -330,7 +410,7 @@ class DispatchTests(RecoveryCase):
         with path.open("r+b") as handle:
             monitor._lock_file_handle(handle)
             try:
-                result = monitor.send_regular_due_report("2026-11-04")
+                result = monitor.send_regular_due_report("2026-11-01")
             finally:
                 monitor._unlock_file_handle(handle)
         self.assertEqual(result["reason"], "dispatch_busy")
@@ -340,10 +420,164 @@ class DispatchTests(RecoveryCase):
     def test_disabled_or_before_start_does_not_send(self):
         _, _, smtp = self.dispatch_fixtures()
         with patch.dict(os.environ, {"REGULAR_DUE_ALERT_ENABLED": "0"}):
-            self.assertEqual(monitor.send_regular_due_report("2026-11-04")["reason"], "disabled")
+            self.assertEqual(monitor.send_regular_due_report("2026-11-01")["reason"], "disabled")
         with patch.dict(os.environ, {"REGULAR_DUE_ALERT_START_DATE": "2026-12-01"}):
-            self.assertEqual(monitor.send_regular_due_report("2026-11-04")["reason"], "before_start_date")
+            self.assertEqual(monitor.send_regular_due_report("2026-11-01")["reason"], "before_start_date")
         smtp.assert_not_called()
+
+
+class ReminderIntegrityTests(RecoveryCase):
+    def test_deleting_received_row_after_daily_report_does_not_trigger_request(self):
+        self.ready_collector(date(2026, 11, 1))
+        self.insert(2, {"invoice_type": "regular", "invoice_date": "2026-10-31"})
+        rule = monitor._rule_by_key("securepoint")
+        with (patch.object(monitor, "REGULAR_DUE_RULES", (rule,)),
+              patch.object(monitor, "_send_html_mail") as smtp):
+            first = monitor.send_regular_due_report("2026-11-01")
+            self.assertEqual(first["ok_count"], 1)
+            with sqlite3.connect(self.database) as db:
+                db.execute("DELETE FROM invoices WHERE id=2")
+            db.close()
+            self.assertFalse(monitor._scheduler_due(date(2026, 11, 1)))
+            next_check = monitor.send_regular_due_report("2026-11-01")
+            self.assertEqual(next_check["vendor_alerts"][0]["reason"], "not_missing_in_daily_report")
+            smtp.assert_called_once()
+
+    def test_directory_date_is_not_the_invoice_date(self):
+        self.assertIsNone(monitor._invoice_issue_date({"pdf_path": "D:/2026-12-01/tax.pdf"}))
+        self.assertEqual(monitor._invoice_issue_date({"pdf_path": "D:/2026-12-01/20261130.pdf"}), date(2026, 11, 30))
+
+    def test_incident_replay_and_more_than_one_thousand_mixed_rows(self):
+        self.create_database()
+        self.insert(107, {"invoice_type": "regular", "invoice_date": "2026-05-25"})
+        rule = monitor._rule_by_key("securepoint")
+        with (patch.dict(os.environ, {"REGULAR_DUE_ALERT_START_DATE": "2026-06-01"}),
+              patch.object(monitor, "REGULAR_DUE_RULES", (rule,))):
+            for month in range(6, 12):
+                self.insert(107 + month, {"invoice_type": "regular", "invoice_date": f"2026-{month:02d}-25"})
+            # 6 regular invoices and 193 purchases put #107 exactly at rank 200.
+            with sqlite3.connect(self.database) as db:
+                db.executemany("INSERT INTO invoices (id, json_data) VALUES (?,?)",
+                               [(i, '{"invoice_type":"purchase"}') for i in range(146, 339)])
+            db.close()
+            for size in (200, 201, 202, 1202):
+                if size > 200:
+                    with sqlite3.connect(self.database) as db:
+                        db.executemany("INSERT OR IGNORE INTO invoices (id, json_data) VALUES (?,?)",
+                                       [(i, '{"invoice_type":"purchase"}') for i in range(339, 139 + size)])
+                    db.close()
+                with self.subTest(size=size):
+                    report = monitor.build_regular_due_report("2026-12-22")
+                    self.assertEqual(report["missing_count"], 0)
+                    self.assertEqual(report["items"][0]["expected_issue_date"], "2026-12-31")
+                    self.assertEqual(report["items"][0]["status"], "수신예정")
+            with patch.dict(os.environ, {"REGULAR_DUE_ALERT_SCAN_LIMIT": "1"}):
+                self.assertEqual(monitor.build_regular_due_report("2026-06-01")["warning_count"], 1)
+                self.assertEqual(monitor.regular_due_history(limit=500)["item_count"], 7)
+
+    def test_true_missing_then_late_same_period_receipt_cancels_before_smtp(self):
+        self.ready_collector(date(2026, 11, 1))
+        rule = monitor._rule_by_key("securepoint")
+        with patch.object(monitor, "REGULAR_DUE_RULES", (rule,)):
+            report = monitor.build_regular_due_report("2026-11-01")
+            self.assertEqual(report["missing_count"], 1)
+            def receive(*args, **kwargs):
+                self.insert(2, {"invoice_type": "regular", "invoice_date": "2026-10-25"})
+            with patch.object(monitor, "_send_html_mail", side_effect=receive) as smtp:
+                result = monitor.send_regular_due_report("2026-11-01")
+                self.assertEqual(result["vendor_alerts"][0]["reason"], "already_received")
+                smtp.assert_called_once()
+            self.assertEqual(monitor.build_regular_due_report("2026-11-01")["warning_count"], 1)
+
+    def test_true_missing_sends_on_schedule_once_even_with_internal_force(self):
+        self.ready_collector(date(2027, 1, 1))
+        rule = monitor._rule_by_key("securepoint")
+        with (patch.object(monitor, "REGULAR_DUE_RULES", (rule,)),
+              patch.object(monitor, "_send_html_mail") as smtp):
+            result = monitor.send_regular_due_report("2027-01-01")
+            self.assertEqual(result["vendor_alerts"][0]["to"], "manage@securepoint.co.kr")
+            self.assertIn("시큐어포인트 세금계산서 담당자님", smtp.call_args.args[2])
+            self.assertFalse(monitor._scheduler_due(date(2027, 1, 1)))
+            forced = monitor.send_regular_due_report("2027-01-01", force=True)
+            self.assertEqual(forced["vendor_alerts"][0]["reason"], "already_sent")
+            self.assertEqual(smtp.call_count, 3)
+
+    def test_no_backfill_of_old_month_even_with_force_or_misleading_trigger(self):
+        self.ready_collector(date(2026, 12, 22))
+        rule = monitor._rule_by_key("securepoint")
+        with (patch.dict(os.environ, {"REGULAR_DUE_ALERT_START_DATE": "2026-06-01"}),
+              patch.object(monitor, "REGULAR_DUE_RULES", (rule,)),
+              patch.object(monitor, "_send_html_mail") as smtp):
+            for day in ("2026-12-22", "2026-06-01", "2027-01-01"):
+                report = monitor.build_regular_due_report(day)
+                self.assertEqual(report["missing_count"], 1)
+                report["items"][0]["is_trigger"] = True
+                for force in (False, True):
+                    res = monitor._send_regular_vendor_alerts(report, {}, force=force)
+                    self.assertEqual(res[0]["reason"], "outside_notification_day")
+            smtp.assert_not_called()
+            monitor._save_state({"sent": {"2026-12-22:old": "2026-12-22T12:00:00"}})
+            self.assertFalse(monitor._scheduler_due(date(2026, 12, 22)))
+
+    def test_collection_failed_running_stale_or_partial_blocks_external(self):
+        self.ready_collector(date(2026, 11, 1))
+        report = self.report()
+        with patch.object(monitor, "_send_html_mail") as smtp:
+            for change in ({"status": "error"}, {"running": True}, {"failed_count": 1},
+                           {"deferred_count": 1}, {"errors": ["failed"]},
+                           {"last_finished_at": (datetime.now(timezone.utc) - timedelta(minutes=6)).isoformat()}):
+                with self.subTest(change=change), patch.dict(self.status, change):
+                    results = monitor._send_regular_vendor_alerts(report, {})
+                    self.assertTrue(all(x["reason"] == "collection_unconfirmed" for x in results))
+            path = self.root / "purchase_mail_collect_state.json"
+            path.write_text('{"processed":{},"failures":{"one":{}}}', encoding="utf-8")
+            self.assertFalse(monitor._collection_ready())
+            path.unlink()
+            self.assertEqual(monitor._send_regular_vendor_alerts(report, {})[0]["reason"], "verification_failed")
+            smtp.assert_not_called()
+
+    def test_unreadable_unknown_date_or_empty_snapshot_never_requests_issuance(self):
+        self.ready_collector(date(2026, 11, 1))
+        with patch.object(monitor, "_send_html_mail") as smtp:
+            with patch.object(monitor, "_load_regular_invoices", return_value=[]):
+                self.assertEqual(monitor._send_regular_vendor_alerts(self.report(), {})[0]["reason"], "empty_history")
+            self.insert(2, {"invoice_type": "regular", "invoice_date": "bad"})
+            report = self.report()
+            report["items"] = report["items"][:1]
+            self.assertEqual(monitor._send_regular_vendor_alerts(report, {})[0]["reason"], "unconfirmed_invoice_date")
+            self.insert(3, {}, raw_json="")
+            self.assertEqual(monitor._send_regular_vendor_alerts(report, {})[0]["reason"], "verification_failed")
+            smtp.assert_not_called()
+
+    def test_lost_smtp_ack_and_post_send_write_failure_do_not_duplicate(self):
+        self.ready_collector(date(2026, 11, 1))
+        for index, failure in enumerate((smtplib.SMTPServerDisconnected("no reply"), None)):
+            report = self.report()
+            report["items"] = [report["items"][index]]
+            with self.subTest(index=index), patch.object(monitor, "_send_html_mail", side_effect=failure) as smtp:
+                if failure:
+                    result = monitor._send_regular_vendor_alerts(report, {})
+                    self.assertEqual(result[0]["reason"], "delivery_unconfirmed")
+                else:
+                    real_save = monitor._save_state
+                    def fail_save(state):
+                        if state.get("vendor_alert_sent"):
+                            raise OSError("disk full")
+                        real_save(state)
+                    with patch.object(monitor, "_save_state", side_effect=fail_save), self.assertRaises(OSError):
+                        monitor._send_regular_vendor_alerts(report, {})
+                persisted = monitor._load_state()
+                self.assertTrue(persisted["vendor_alert_pending"])
+                result = monitor._send_regular_vendor_alerts(report, persisted, force=True)
+                self.assertEqual(result[0]["reason"], "delivery_unconfirmed")
+                smtp.assert_called_once()
+
+    def test_invalid_ledger_or_pending_shape_fails_closed(self):
+        for bad in ("", '{"vendor_alert_pending":[]}', '{"vendor_alert_sent":{"key":null}}'):
+            with self.subTest(bad=bad):
+                monitor._state_path().write_text(bad, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    monitor._load_state()
 
 
 class SMTPReceiptTests(RecoveryCase):
